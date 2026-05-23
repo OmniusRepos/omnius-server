@@ -52,9 +52,12 @@ type ytsMovie struct {
 	} `json:"torrents"`
 }
 
+// YTSBaseURL is the current working YTS API base URL (auto-detected from mirrors on startup)
+var YTSBaseURL = "https://yts.mx/api/v2"
+
 func NewYTSProvider() *YTSProvider {
 	return &YTSProvider{
-		baseURL: "https://yts.mx/api/v2",
+		baseURL: YTSBaseURL,
 	}
 }
 

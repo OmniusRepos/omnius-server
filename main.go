@@ -58,12 +58,14 @@ func init() {
 	// Allow override via env var
 	if url := os.Getenv("YTS_API_URL"); url != "" {
 		ytsAPIBaseURL = url
+		providers.YTSBaseURL = url
 		log.Printf("Using YTS API from env: %s", ytsAPIBaseURL)
 	} else {
 		// Auto-detect working mirror
 		go detectWorkingYTSMirror()
 		// Set default while detecting
 		ytsAPIBaseURL = ytsMirrors[0]
+		providers.YTSBaseURL = ytsMirrors[0]
 	}
 
 	// EZTV mirror detection
@@ -101,6 +103,7 @@ func detectWorkingYTSMirror() {
 		if err == nil && resp.StatusCode == 200 {
 			resp.Body.Close()
 			ytsAPIBaseURL = mirror
+			providers.YTSBaseURL = mirror
 			log.Printf("YTS mirror detected: %s", mirror)
 			return
 		}
@@ -873,6 +876,7 @@ func main() {
 				}
 
 				ytsAPIBaseURL = req.Mirror
+				providers.YTSBaseURL = req.Mirror
 				log.Printf("YTS mirror changed to: %s", ytsAPIBaseURL)
 
 				w.Header().Set("Content-Type", "application/json")
