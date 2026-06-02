@@ -148,7 +148,23 @@ func (d *DB) GetEpisodes(seriesID uint, season int) ([]models.Episode, error) {
 	return episodes, nil
 }
 
+// ensureSeason creates the parent seasons row if missing. Episodes have a
+// foreign key to seasons(series_id, season_number), so the season must exist
+// before any episode is inserted. Idempotent via ON CONFLICT DO NOTHING.
+func (d *DB) ensureSeason(seriesID, seasonNumber uint) error {
+	season := &models.Season{SeriesID: seriesID, SeasonNumber: seasonNumber}
+	return d.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "series_id"}, {Name: "season_number"}},
+		DoNothing: true,
+	}).Create(season).Error
+}
+
 func (d *DB) CreateEpisode(e *models.Episode) error {
+	// Episodes FK-reference seasons(series_id, season_number); make sure the
+	// parent season exists first or the insert fails with a FK violation.
+	if err := d.ensureSeason(e.SeriesID, e.SeasonNumber); err != nil {
+		return err
+	}
 	return d.Clauses(clause.OnConflict{
 		Columns: []clause.Column{
 			{Name: "series_id"}, {Name: "season_number"}, {Name: "episode_number"},
