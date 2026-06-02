@@ -45,9 +45,9 @@ func (Season) TableName() string { return "seasons" }
 
 type Episode struct {
 	ID            uint   `json:"id" gorm:"primaryKey"`
-	SeriesID      uint   `json:"series_id" gorm:"index;not null"`
-	SeasonNumber  uint   `json:"season_number" gorm:"column:season_number"`
-	EpisodeNumber uint   `json:"episode_number" gorm:"column:episode_number"`
+	SeriesID      uint   `json:"series_id" gorm:"not null;index;uniqueIndex:idx_episode_unique,priority:1"`
+	SeasonNumber  uint   `json:"season_number" gorm:"column:season_number;uniqueIndex:idx_episode_unique,priority:2"`
+	EpisodeNumber uint   `json:"episode_number" gorm:"column:episode_number;uniqueIndex:idx_episode_unique,priority:3"`
 	Title         string `json:"title"`
 	Summary       string `json:"summary,omitempty"`
 	AirDate       string `json:"air_date,omitempty"`
