@@ -182,6 +182,29 @@ func (s *IPTVSyncService) setPhase(phase string, progress, total int) {
 // #EXTINF:-1 tvg-id="ID" tvg-country="US" tvg-language="English" tvg-logo="URL" group-title="Category",Channel Name
 // http://stream-url
 
+// countryFromID extracts the ISO country code from an iptv-org style channel
+// id such as "RTSH1.al@HD" or "OraNews.al" -> "al". Returns "" when absent.
+func countryFromID(tvgID string) string {
+	s := tvgID
+	if i := strings.Index(s, "@"); i >= 0 {
+		s = s[:i]
+	}
+	dot := strings.LastIndex(s, ".")
+	if dot < 0 {
+		return ""
+	}
+	cc := s[dot+1:]
+	if len(cc) != 2 {
+		return ""
+	}
+	for _, r := range cc {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return ""
+		}
+	}
+	return cc
+}
+
 func parseM3U(reader io.Reader) ([]models.Channel, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB buffer for long lines
@@ -208,16 +231,23 @@ func parseM3U(reader io.Reader) ([]models.Channel, error) {
 
 		// This is a URL line
 		if current != nil && (strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://")) {
+			// Country comes from tvg-country when present; iptv-org per-country
+			// playlists omit it, so fall back to the id suffix (e.g. "RTSH1.al").
+			country := current.country
+			if country == "" {
+				country = countryFromID(current.tvgID)
+			}
+
 			id := current.tvgID
 			if id == "" {
 				// Generate ID from name
-				id = strings.ReplaceAll(current.name, " ", "") + "." + strings.ToLower(current.country)
+				id = strings.ReplaceAll(current.name, " ", "") + "." + strings.ToLower(country)
 			}
 
 			ch := models.Channel{
 				ID:        id,
 				Name:      current.name,
-				Country:   strings.ToUpper(current.country),
+				Country:   strings.ToUpper(country),
 				Logo:      current.logo,
 				StreamURL: line,
 			}
