@@ -113,6 +113,14 @@ func (s *IPTVSyncService) doM3USync(m3uURL string) error {
 
 	log.Printf("[IPTV Sync] Parsed %d channels from M3U", len(channels))
 
+	// Replace semantics: the M3U is the source of truth, so clear existing
+	// channels first (only after a successful fetch+parse, so a failed sync
+	// never wipes the current list). Prevents stale/duplicate channels from a
+	// previously synced playlist lingering alongside the new one.
+	if err := s.db.ClearChannels(); err != nil {
+		log.Printf("[IPTV Sync] Warning: failed to clear existing channels: %v", err)
+	}
+
 	// 3. Store channels (skip blocklisted)
 	blocklist := s.db.GetBlocklistedIDs()
 	total := len(channels)
