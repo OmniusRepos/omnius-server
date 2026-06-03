@@ -1107,6 +1107,23 @@ func main() {
 	// Static files
 	r.Handle("/static/*", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 
+	// Curated IPTV playlists embedded in the binary, e.g. for the channels
+	// sync (POST /admin/api/channels/sync with this URL as m3u_url).
+	r.Get("/playlists/{name}", func(w http.ResponseWriter, req *http.Request) {
+		name := chi.URLParam(req, "name")
+		if strings.Contains(name, "/") || strings.Contains(name, "..") {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		data, err := staticFS.ReadFile("static/playlists/" + name)
+		if err != nil {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/x-mpegurl")
+		w.Write(data)
+	})
+
 	// Start server
 	serverAddr := ":" + cfg.Port
 	log.Printf("Starting Torrent Server on http://localhost%s", serverAddr)
