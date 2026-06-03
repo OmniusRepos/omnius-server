@@ -94,6 +94,16 @@ func (d *DB) UpsertChannelCountry(c *models.ChannelCountry) error {
 	}).Create(c).Error
 }
 
+// EnsureChannelCountry inserts a country only if its code is not already
+// present, leaving existing reference data (name, flag) untouched. Used for
+// countries discovered in an M3U that may already have proper reference data.
+func (d *DB) EnsureChannelCountry(c *models.ChannelCountry) error {
+	return d.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "code"}},
+		DoNothing: true,
+	}).Create(c).Error
+}
+
 func (d *DB) UpsertChannelCategory(c *models.ChannelCategory) error {
 	return d.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "id"}},

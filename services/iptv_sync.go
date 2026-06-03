@@ -143,11 +143,14 @@ func (s *IPTVSyncService) doM3USync(m3uURL string) error {
 		}
 	}
 
-	// Auto-create any countries/categories not in reference data
+	// Auto-create any countries not already present from reference data.
+	// Use Ensure (insert-if-missing) so we don't clobber the names/flags that
+	// syncCountriesFromAPI just loaded; the code-as-name is only a fallback for
+	// countries the reference API doesn't know about.
 	for code := range countrySeen {
-		s.db.UpsertChannelCountry(&models.ChannelCountry{
+		s.db.EnsureChannelCountry(&models.ChannelCountry{
 			Code: strings.ToUpper(code),
-			Name: strings.ToUpper(code), // will be overwritten if API data exists
+			Name: strings.ToUpper(code),
 		})
 	}
 	for cat := range categorySeen {
