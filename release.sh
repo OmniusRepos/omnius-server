@@ -75,7 +75,10 @@ if [ -z "$NOTES" ]; then
     NOTES="Release v$NEW_VERSION"
 fi
 
+# Publish to the public omnius-releases repo (source repo is private; the
+# in-app update check reads releases from omnius-releases).
 gh release create "v$NEW_VERSION" \
+    --repo OmniusRepos/omnius-releases \
     --title "v$NEW_VERSION" \
     --notes "$NOTES"
 

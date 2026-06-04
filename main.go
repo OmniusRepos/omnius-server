@@ -41,6 +41,11 @@ var staticFS embed.FS
 var Version = "dev"
 var Commit = ""
 
+// githubReleasesRepo hosts public release metadata/binaries, kept separate from
+// the private source repo so the in-app update check (unauthenticated GitHub
+// API) keeps working.
+const githubReleasesRepo = "OmniusRepos/omnius-releases"
+
 const imdbAPIBaseURL = "https://api.imdbapi.dev"
 // YTS API URL - auto-detected from working mirrors
 var ytsAPIBaseURL string
@@ -936,7 +941,7 @@ func main() {
 			}
 
 			client := &http.Client{Timeout: 10 * time.Second}
-			resp, err := client.Get("https://api.github.com/repos/OmniusRepos/omnius-server/releases/latest")
+			resp, err := client.Get("https://api.github.com/repos/" + githubReleasesRepo + "/releases/latest")
 			if err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadGateway)
@@ -1001,7 +1006,7 @@ func main() {
 				goos := runtime.GOOS
 				goarch := runtime.GOARCH
 
-				downloadURL := fmt.Sprintf("https://github.com/OmniusRepos/omnius-server/releases/latest/download/omnius-%s-%s", goos, goarch)
+				downloadURL := fmt.Sprintf("https://github.com/%s/releases/latest/download/omnius-%s-%s", githubReleasesRepo, goos, goarch)
 
 				client := &http.Client{Timeout: 120 * time.Second}
 				resp, err := client.Get(downloadURL)

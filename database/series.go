@@ -81,7 +81,10 @@ func (d *DB) ListSeries(filter SeriesFilter) ([]models.Series, int, error) {
 
 	var seriesList []models.Series
 	err := query.
-		Order(fmt.Sprintf("%s %s", sortCol, orderDir)).
+		// id tiebreaker keeps ordering stable across paginated pages when the
+		// sort column has ties (e.g. many series share a rating); without it,
+		// tied rows can shuffle between pages and the client sees duplicates.
+		Order(fmt.Sprintf("%s %s, id DESC", sortCol, orderDir)).
 		Limit(filter.Limit).
 		Offset(offset).
 		Find(&seriesList).Error
