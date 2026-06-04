@@ -167,11 +167,40 @@ type HomeMovieHero struct {
 
 // HomeSectionResponse is the response format for home sections
 type HomeSectionResponse struct {
-	ID          string          `json:"id"`
-	Title       string          `json:"title"`
-	Type        string          `json:"type"`         // data source: recent, top_rated, genre, curated_list, query
-	DisplayType string          `json:"display_type"` // UI layout: carousel, grid, featured, hero, banner, slider
-	Movies      []HomeMovieSlim `json:"movies,omitempty"`
+	ID          string           `json:"id"`
+	Title       string           `json:"title"`
+	Type        string           `json:"type"`         // data source: recent, top_rated, genre, curated_list, query
+	DisplayType string           `json:"display_type"` // UI layout: carousel, grid, featured, hero, banner, slider
+	ContentType string           `json:"content_type"` // "movie" (default) or "series"
+	Movies      []HomeMovieSlim  `json:"movies,omitempty"`
+	Series      []HomeSeriesSlim `json:"series,omitempty"`
+}
+
+// HomeSeriesSlim is the compact series shape for home rows
+type HomeSeriesSlim struct {
+	ID          uint    `json:"id"`
+	Title       string  `json:"title"`
+	Year        uint    `json:"year"`
+	Rating      float32 `json:"rating"`
+	PosterImage string  `json:"poster_image"`
+}
+
+func toSlimSeries(s models.Series) HomeSeriesSlim {
+	return HomeSeriesSlim{
+		ID:          s.ID,
+		Title:       s.Title,
+		Year:        s.Year,
+		Rating:      s.Rating,
+		PosterImage: s.PosterImage,
+	}
+}
+
+func toSlimSeriesList(list []models.Series) []HomeSeriesSlim {
+	slim := make([]HomeSeriesSlim, len(list))
+	for i, s := range list {
+		slim[i] = toSlimSeries(s)
+	}
+	return slim
 }
 
 func toSlimMovie(m models.Movie) HomeMovieSlim {
@@ -227,6 +256,34 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			// Series-based query sections (content_type=="series"). Mirrors the
+			// movie mapping but reads from ListSeries, so a home row can be a TV
+			// shows carousel/grid.
+			if s.ContentType == "series" {
+				var series []models.Series
+				switch s.SectionType {
+				case "recent":
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, SortBy: "date_added", OrderBy: "desc"})
+				case "genre":
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: s.SortBy, OrderBy: s.OrderBy})
+				case "top_rated":
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, MinimumRating: s.MinimumRating, SortBy: "rating", OrderBy: "desc"})
+				default:
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: s.SortBy, OrderBy: s.OrderBy})
+				}
+				if len(series) > 0 {
+					sections = append(sections, HomeSectionResponse{
+						ID:          s.SectionID,
+						Title:       s.Title,
+						Type:        s.SectionType,
+						DisplayType: s.DisplayType,
+						ContentType: "series",
+						Series:      toSlimSeriesList(series),
+					})
+				}
+				continue
+			}
+
 			// Query-based sections (carousel, grid, featured, top10)
 			switch s.SectionType {
 			case "top_viewed":
@@ -279,6 +336,7 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 					Title:       s.Title,
 					Type:        s.SectionType,
 					DisplayType: s.DisplayType,
+					ContentType: "movie",
 					Movies:      toSlimMovies(movies),
 				})
 			}
