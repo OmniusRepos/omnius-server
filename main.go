@@ -217,6 +217,10 @@ func main() {
 	// Initialize analytics handler
 	analyticsHandler := handlers.NewAnalyticsHandler(db, torrentService)
 
+	// Initialize yts.lu (en.yts.lu) handler — TV/movie discovery + import
+	ytsluHandler := handlers.NewYTSLUHandler()
+	ytsluHandler.SetSyncService(syncService)
+
 	// YTS-compatible API (public)
 	r.Route("/api/v2", func(r chi.Router) {
 		// Server config (client reads this to build sidebar)
@@ -359,6 +363,12 @@ func main() {
 			})
 		})
 
+		// yts.lu (en.yts.lu) discovery proxies — TMDB metadata + torrents
+		r.Get("/api/ytslu/list", ytsluHandler.List)
+		r.Get("/api/ytslu/tv_details", ytsluHandler.TVDetails)
+		r.Get("/api/ytslu/season_details", ytsluHandler.SeasonDetails)
+		r.Get("/api/ytslu/torrents", ytsluHandler.Torrents)
+
 		// Torrent aggregator - search all providers
 		r.Get("/api/torrents/search", func(w http.ResponseWriter, r *http.Request) {
 			query := r.URL.Query().Get("query")
@@ -433,6 +443,9 @@ func main() {
 		// Protected admin API routes
 		r.Group(func(r chi.Router) {
 			r.Use(auth.RequireAuth)
+
+			// yts.lu import (writes to catalog) — protected
+			r.Post("/api/ytslu/import", ytsluHandler.Import)
 
 			// Legacy admin routes (form-based)
 			r.Post("/movies", adminHandler.AddMovie)

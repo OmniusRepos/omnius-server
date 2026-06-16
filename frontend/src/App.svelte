@@ -16,6 +16,7 @@
   import ApiDocs from './routes/ApiDocs.svelte';
   import Settings from './routes/Settings.svelte';
   import TorrentSearch from './routes/TorrentSearch.svelte';
+  import Discover from './routes/Discover.svelte';
 
   let isAuthenticated = $state(false);
   let checkingAuth = $state(true);
@@ -51,6 +52,7 @@
     '/curated': Curated,
     '/api-docs': ApiDocs,
     '/torrents': TorrentSearch,
+    '/discover': Discover,
     '/settings': Settings,
   };
 </script>

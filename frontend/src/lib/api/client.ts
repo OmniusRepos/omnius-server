@@ -523,6 +523,99 @@ export async function syncSubtitles(imdbCode: string, languages = 'en,sq,es,fr,d
   });
 }
 
+// yts.lu Discovery (TMDB metadata + torrents via en.yts.lu)
+export type YtsluMode = 'tv' | 'movie';
+
+export type YtsluList =
+  | 'popular'
+  | 'top_rated'
+  | 'trending'
+  | 'discover'
+  | 'search'
+  | 'upcoming'
+  | 'now_playing'
+  | 'on_the_air'
+  | 'airing_today';
+
+export interface YtsluItem {
+  id: number;
+  media_type?: string;
+  title?: string;
+  name?: string;
+  overview: string;
+  year?: number;
+  genres?: string[];
+  vote_average: number;
+  vote_count: number;
+  popularity: number;
+  poster_url: string;
+  backdrop_url: string;
+}
+
+export interface YtsluListResult {
+  page: number;
+  total_pages: number;
+  total_results: number;
+  results: YtsluItem[];
+}
+
+export async function ytsluList(params: {
+  list: YtsluList;
+  mode: YtsluMode;
+  page?: number;
+  sort?: string;
+  q?: string;
+  genre?: string;
+  year?: number;
+  time?: string;
+}): Promise<YtsluListResult> {
+  const query = new URLSearchParams();
+  query.set('list', params.list);
+  query.set('mode', params.mode);
+  query.set('page', String(params.page ?? 1));
+  if (params.sort) query.set('sort', params.sort);
+  if (params.q) query.set('q', params.q);
+  if (params.genre) query.set('genre', params.genre);
+  if (params.year != null) query.set('year', String(params.year));
+  if (params.time) query.set('time', params.time);
+
+  const res = await request<{ status: string; data: YtsluListResult }>(
+    `${API_BASE}/ytslu/list?${query}`
+  );
+  return res.data;
+}
+
+export interface YtsluImportResult {
+  ok: boolean;
+  imported: number;
+  message: string;
+}
+
+export async function ytsluImport(item: {
+  title: string;
+  year?: number;
+  kind: YtsluMode;
+}): Promise<YtsluImportResult> {
+  const res = await fetch(`${API_BASE}/ytslu/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(item),
+  });
+  const data = await res.json().catch(() => ({} as Record<string, unknown>));
+  if (!res.ok) {
+    return { ok: false, imported: 0, message: (data as any).status_message || `Import failed (${res.status})` };
+  }
+  const imported = (data as any).data?.imported ?? 0;
+  return {
+    ok: imported > 0,
+    imported,
+    message:
+      imported > 0
+        ? `Imported ${imported} title${imported === 1 ? '' : 's'}`
+        : 'No match found to import (not on the torrent sources)',
+  };
+}
+
 // Auth
 export async function logout() {
   window.location.href = '/admin/logout';
