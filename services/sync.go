@@ -16,6 +16,7 @@ type SyncService struct {
 	db              *database.DB
 	providers       []providers.TorrentProvider
 	imdb            *IMDBService
+	ytslu           *providers.YTSLUProvider
 	subtitleService *SubtitleService
 	mu              sync.Mutex
 	running         bool
@@ -30,6 +31,7 @@ func NewSyncService(db *database.DB, subtitlesDir string) *SyncService {
 	return &SyncService{
 		db:              db,
 		imdb:            NewIMDBService(),
+		ytslu:           providers.NewYTSLUProvider(),
 		subtitleService: NewSubtitleServiceWithDB(db, subtitlesDir),
 		providers: []providers.TorrentProvider{
 			providers.NewYTSProvider(),
@@ -124,7 +126,13 @@ func (s *SyncService) SearchAndSyncSeries(query string, max int) ([]models.Serie
 
 		imdbID := strings.TrimPrefix(t.ID, "tt")
 		eztvHits, _ := providers.FetchEZTVTorrents(imdbID)
-		if len(eztvHits) == 0 {
+		hasTorrents := len(eztvHits) > 0
+		if !hasTorrents {
+			// Fallback: admit shows yts.lu has torrents for even when EZTV doesn't.
+			ytsluHits, _ := s.ytslu.SearchTorrents("tv", t.PrimaryTitle, t.StartYear, "all")
+			hasTorrents = len(ytsluHits) > 0
+		}
+		if !hasTorrents {
 			continue
 		}
 
@@ -573,7 +581,10 @@ func (s *SyncService) RefreshSeries(series *models.Series) (*models.Series, erro
 	// Sync torrents from EZTV (this also creates episodes if IMDB had none)
 	s.syncSeriesEpisodeTorrents(series)
 
-	// Re-count episodes from DB (EZTV may have created episodes that IMDB didn't have)
+	// Also sync torrents from yts.lu (covers shows EZTV misses; aggregates TPB etc.)
+	s.syncSeriesEpisodeTorrentsYTSLU(series)
+
+	// Re-count episodes from DB (EZTV/yts.lu may have created episodes that IMDB didn't have)
 	if totalEpisodes == 0 {
 		actualCount := 0
 		for season := 1; season <= int(series.TotalSeasons)+1; season++ {
@@ -703,6 +714,132 @@ func (s *SyncService) syncSeriesEpisodeTorrents(series *models.Series) {
 	}
 
 	log.Printf("Saved %d season packs and %d episode torrents for %s (deduped from %d)", seasonPackCount, episodeTorrentCount, series.Title, len(results))
+}
+
+// syncSeriesEpisodeTorrentsYTSLU fetches torrents from yts.lu (by title + year)
+// and persists season packs + best-per-quality episode torrents. It complements
+// EZTV: yts.lu aggregates additional sources (TPB proxy, etc.) and often has shows
+// EZTV lacks. Re-runs are idempotent — season packs dedupe by hash in the DB layer,
+// and episode torrents are skipped when the episode already has that hash.
+func (s *SyncService) syncSeriesEpisodeTorrentsYTSLU(series *models.Series) {
+	if series.Title == "" {
+		return
+	}
+
+	results, err := s.ytslu.SearchTorrents("tv", series.Title, int(series.Year), "all")
+	if err != nil {
+		log.Printf("Failed to fetch yts.lu torrents for %s: %v", series.Title, err)
+		return
+	}
+	if len(results) == 0 {
+		return
+	}
+	log.Printf("Found %d torrents from yts.lu for %s", len(results), series.Title)
+
+	seasonPackCount := 0
+	episodeTorrentCount := 0
+
+	type epKey struct {
+		Season  int
+		Episode int
+		Quality string
+	}
+	bestPerQuality := make(map[epKey]providers.YTSLUTorrent)
+
+	for _, result := range results {
+		if result.Season == 0 {
+			continue
+		}
+
+		// Season packs go straight through (deduped by hash in CreateSeasonPack).
+		if result.Episode == 0 {
+			pack := &models.SeasonPack{
+				SeriesID:  series.ID,
+				Season:    uint(result.Season),
+				Hash:      result.Hash,
+				Quality:   result.Quality,
+				Seeds:     uint(result.Seeds),
+				Peers:     uint(result.Peers),
+				Size:      result.Size,
+				SizeBytes: result.SizeBytes,
+				Source:    "YTS.LU",
+			}
+			if err := s.db.CreateSeasonPack(pack); err == nil {
+				seasonPackCount++
+			}
+			continue
+		}
+
+		// Normalize quality to the tiers the UI groups by.
+		q := result.Quality
+		switch q {
+		case "720p", "1080p", "2160p":
+		default:
+			q = "480p"
+		}
+		result.Quality = q
+
+		key := epKey{Season: result.Season, Episode: result.Episode, Quality: q}
+		if existing, ok := bestPerQuality[key]; !ok || result.Seeds > existing.Seeds {
+			bestPerQuality[key] = result
+		}
+	}
+
+	for _, result := range bestPerQuality {
+		// Get or create the episode.
+		episodes, _ := s.db.GetEpisodes(series.ID, result.Season)
+		var episode *models.Episode
+		for i := range episodes {
+			if episodes[i].EpisodeNumber == uint(result.Episode) {
+				episode = &episodes[i]
+				break
+			}
+		}
+		if episode == nil {
+			episode = &models.Episode{
+				SeriesID:      series.ID,
+				SeasonNumber:  uint(result.Season),
+				EpisodeNumber: uint(result.Episode),
+				Title:         fmt.Sprintf("Episode %d", result.Episode),
+			}
+			if err := s.db.CreateEpisode(episode); err != nil {
+				continue
+			}
+		}
+
+		// Skip if this episode already carries this hash (idempotent re-runs,
+		// and avoids dupes when EZTV already added the same release).
+		existingTorrents, _ := s.db.GetEpisodeTorrents(episode.ID)
+		dup := false
+		for _, t := range existingTorrents {
+			if strings.EqualFold(t.Hash, result.Hash) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+
+		torrent := &models.EpisodeTorrent{
+			EpisodeID:     episode.ID,
+			SeriesID:      series.ID,
+			SeasonNumber:  uint(result.Season),
+			EpisodeNumber: uint(result.Episode),
+			Hash:          result.Hash,
+			Quality:       result.Quality,
+			Seeds:         uint(result.Seeds),
+			Peers:         uint(result.Peers),
+			Size:          result.Size,
+			SizeBytes:     result.SizeBytes,
+			ReleaseGroup:  "YTS.LU",
+		}
+		if err := s.db.CreateEpisodeTorrent(torrent); err == nil {
+			episodeTorrentCount++
+		}
+	}
+
+	log.Printf("Saved %d season packs and %d episode torrents from yts.lu for %s", seasonPackCount, episodeTorrentCount, series.Title)
 }
 
 // SyncEpisode fetches torrents for a specific episode

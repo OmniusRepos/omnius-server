@@ -135,6 +135,9 @@ export async function updateMovie(id: number, data: Partial<{
   yt_trailer_code: string;
   medium_cover_image: string;
   background_image: string;
+  status: string;
+  release_date: string;
+  franchise: string;
 }>) {
   return request<Movie>(`${API_BASE}/movies/${id}`, {
     method: 'PUT',
@@ -156,6 +159,7 @@ export interface Series {
   title: string;
   title_slug?: string;
   year: number;
+  end_year?: number;
   rating: number;
   runtime?: number;
   genres?: string[];
@@ -412,7 +416,7 @@ export async function getIPTVSyncStatus() {
 }
 
 export async function getChannelStats() {
-  return request<{ channels: number; countries: number; categories: number; with_streams: number }>(
+  return request<{ channels: number; countries: number; categories: number; with_streams: number; blocklisted: number }>(
     `${API_BASE}/channels/stats`
   );
 }

@@ -470,7 +470,7 @@
         {/if}
 
         <h3>Example Request</h3>
-        <pre class="code-block">curl "{window.location.origin}{selectedEndpoint.path}{selectedEndpoint.params.length > 0 ? '?' + selectedEndpoint.params.filter(p => !p.description.includes('in body') && !p.description.includes('in URL')).slice(0, 2).map(p => p.name + '=...').join('&') : ''}"</pre>
+        <pre class="code-block">curl "{window.location.origin}{selectedEndpoint.path}{selectedEndpoint.params.length > 0 ? '?' + selectedEndpoint.params.filter((p: { name: string; type: string; description: string }) => !p.description.includes('in body') && !p.description.includes('in URL')).slice(0, 2).map((p: { name: string; type: string; description: string }) => p.name + '=...').join('&') : ''}"</pre>
       </div>
     {:else}
       <div class="welcome-message">

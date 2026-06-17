@@ -487,6 +487,9 @@
             yt_trailer_code: '',
             medium_cover_image: movie.medium_cover_image || '',
             background_image: '',
+            status: movie.status || 'available',
+            release_date: movie.release_date || '',
+            franchise: movie.franchise || '',
           };
           showEditModal = true;
           return;
@@ -515,6 +518,9 @@
             yt_trailer_code: '',
             medium_cover_image: result.movie.medium_cover_image || '',
             background_image: '',
+            status: result.movie.status || 'available',
+            release_date: result.movie.release_date || '',
+            franchise: result.movie.franchise || '',
           };
           showEditModal = true;
           return;

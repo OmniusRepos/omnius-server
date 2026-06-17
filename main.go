@@ -184,9 +184,9 @@ func main() {
 	r := chi.NewRouter()
 
 	// Global middleware
+	r.Use(realIP) // rewrite RemoteAddr from trusted proxy headers before logging
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(middleware.RealIP)
 	r.Use(corsMiddleware)
 
 	// Health check
@@ -1165,6 +1165,34 @@ func main() {
 
 	// Keep reference to avoid unused import error
 	_ = omdbService
+}
+
+// realIP sets r.RemoteAddr from the proxy-forwarded client IP so request logs
+// show the real client. Use ONLY behind a trusted reverse proxy (this deploy
+// runs behind basepod) — the headers are client-spoofable otherwise. Replaces
+// chi's deprecated middleware.RealIP (GHSA-3fxj-6jh8-hvhx) without changing
+// behavior for this trusted-proxy setup.
+func realIP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ip := forwardedClientIP(r); ip != "" {
+			r.RemoteAddr = ip
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func forwardedClientIP(r *http.Request) string {
+	if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
+		return xrip
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		// The first entry is the original client.
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			return strings.TrimSpace(xff[:i])
+		}
+		return strings.TrimSpace(xff)
+	}
+	return ""
 }
 
 func corsMiddleware(next http.Handler) http.Handler {
