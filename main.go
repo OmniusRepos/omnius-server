@@ -945,6 +945,11 @@ func main() {
 
 		// Check for updates via GitHub releases API
 		r.Get("/api/check-update", func(w http.ResponseWriter, rq *http.Request) {
+			if !auth.IsAuthed(rq) {
+				w.WriteHeader(http.StatusUnauthorized)
+				json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+				return
+			}
 			// Detect Docker: check for /.dockerenv or /run/.containerenv
 			isDocker := false
 			if _, err := os.Stat("/.dockerenv"); err == nil {
@@ -1008,6 +1013,11 @@ func main() {
 
 		// Auto-update: download latest binary from GitHub releases and restart
 			r.Post("/api/update", func(w http.ResponseWriter, r *http.Request) {
+				if !auth.IsAuthed(r) {
+					w.WriteHeader(http.StatusUnauthorized)
+					json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized"})
+					return
+				}
 				execPath, err := os.Executable()
 				if err != nil {
 					w.Header().Set("Content-Type", "application/json")

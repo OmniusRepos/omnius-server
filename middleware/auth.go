@@ -25,6 +25,13 @@ func NewAuthMiddleware(password string) *AuthMiddleware {
 }
 
 // RequireAuth middleware checks for valid session or prompts for login
+// IsAuthed reports whether the request carries a valid admin session. Use it to
+// gate a handler that was registered outside a RequireAuth group.
+func (a *AuthMiddleware) IsAuthed(r *http.Request) bool {
+	c, err := r.Cookie("session")
+	return err == nil && a.validateSession(c.Value)
+}
+
 func (a *AuthMiddleware) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check session cookie

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -528,15 +529,58 @@ func (s *SubtitleService) DownloadSubtitle(downloadURL string) (string, error) {
 	return vtt, nil
 }
 
-// downloadWithHTTP downloads a file using Go's HTTP client
+// validateOutboundURL blocks SSRF. downloadWithHTTP fetches a URL that can come
+// from a user query param, so it must not reach loopback/private/link-local or
+// cloud-metadata addresses, or non-HTTP schemes.
+func validateOutboundURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid url")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("only http(s) urls allowed")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("missing host")
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return fmt.Errorf("cannot resolve host")
+	}
+	for _, ip := range ips {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+			ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+			ip.String() == "169.254.169.254" {
+			return fmt.Errorf("blocked address")
+		}
+	}
+	return nil
+}
+
+// downloadWithHTTP downloads a file using Go's HTTP client.
 func (s *SubtitleService) downloadWithHTTP(downloadURL string) ([]byte, error) {
+	if err := validateOutboundURL(downloadURL); err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequest("GET", downloadURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "OmniusServer v1.0")
 
-	resp, err := s.client.Do(req)
+	// A dedicated client that re-validates every redirect hop, so a URL can't
+	// bounce to an internal address after the first check.
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateOutboundURL(req.URL.String())
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to download subtitle: %w", err)
 	}
@@ -546,7 +590,9 @@ func (s *SubtitleService) downloadWithHTTP(downloadURL string) ([]byte, error) {
 		return nil, fmt.Errorf("failed to download subtitle: HTTP %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	// Cap the body — a subtitle is tiny; this stops a malicious URL from
+	// streaming a huge response into memory.
+	return io.ReadAll(io.LimitReader(resp.Body, 20<<20))
 }
 
 func (s *SubtitleService) searchSubDLEpisode(imdbID string, languages string, season, episode int) (*SubtitleSearchResult, error) {
