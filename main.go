@@ -46,7 +46,7 @@ var Commit = ""
 // API) keeps working.
 const githubReleasesRepo = "OmniusRepos/omnius-releases"
 
-const imdbAPIBaseURL = "https://api.imdbapi.dev"
+const imdbAPIBaseURL = "https://cinemeta.omnius.lol"
 // YTS API URL - auto-detected from working mirrors
 var ytsAPIBaseURL string
 var ytsMirrors = []string{

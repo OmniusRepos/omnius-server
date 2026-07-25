@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/driver/postgres"
@@ -40,9 +41,38 @@ func New(dbPath, databaseURL string) (*DB, error) {
 		Logger: logger.Default.LogMode(logger.Warn),
 	}
 
-	db, err := gorm.Open(dialector, gormConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to database: %w", err)
+	// Connect, retrying for Postgres. At startup — especially right after a host
+	// reboot — the database container's DNS may not resolve yet; exiting on the
+	// first failure means the service stays down until something restarts it.
+	// Waiting for the dependency to come up is the resilient behavior. SQLite is
+	// a local file, so it connects once with no retry.
+	var db *gorm.DB
+	var err error
+	if databaseURL != "" {
+		const maxAttempts = 30
+		for attempt := 1; ; attempt++ {
+			db, err = gorm.Open(dialector, gormConfig)
+			if err == nil {
+				// gorm.Open can defer the real connection, so verify with a ping.
+				if sqlDB, e := db.DB(); e != nil {
+					err = e
+				} else if e := sqlDB.Ping(); e != nil {
+					err = e
+				} else {
+					break
+				}
+			}
+			if attempt >= maxAttempts {
+				return nil, fmt.Errorf("failed to connect to database after %d attempts: %w", maxAttempts, err)
+			}
+			log.Printf("Database not ready (attempt %d/%d): %v — retrying in 2s", attempt, maxAttempts, err)
+			time.Sleep(2 * time.Second)
+		}
+	} else {
+		db, err = gorm.Open(dialector, gormConfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to connect to database: %w", err)
+		}
 	}
 
 	// Enable foreign keys for SQLite

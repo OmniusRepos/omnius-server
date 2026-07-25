@@ -50,7 +50,7 @@ func (h *IMDBHandler) Search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	apiURL := "https://api.imdbapi.dev/search/titles?query=" + url.QueryEscape(query)
+	apiURL := "https://cinemeta.omnius.lol/search/titles?query=" + url.QueryEscape(query)
 
 	// Add type filter if provided (e.g., "tvSeries")
 	if typeFilter := r.URL.Query().Get("type"); typeFilter != "" {
@@ -76,7 +76,7 @@ func (h *IMDBHandler) Title(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := h.client.Get("https://api.imdbapi.dev/titles/" + imdbCode)
+	resp, err := h.client.Get("https://cinemeta.omnius.lol/titles/" + imdbCode)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

@@ -12,7 +12,7 @@ import (
 	"torrent-server/models"
 )
 
-const imdbAPIBaseURL = "https://api.imdbapi.dev"
+const imdbAPIBaseURL = "https://cinemeta.omnius.lol"
 
 type IMDBService struct {
 	client *http.Client
