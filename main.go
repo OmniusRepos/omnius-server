@@ -200,6 +200,9 @@ func main() {
 
 	// Initialize ratings handler
 	ratingsHandler := handlers.NewRatingsHandler(db, syncService)
+	catalogHandler := handlers.NewCatalogHandler(imdbService, syncService)
+	// When set, catalog-write endpoints require Authorization: Bearer <token>.
+	catalogToken := os.Getenv("CATALOG_TOKEN")
 
 	// Initialize series handler
 	seriesHandler := handlers.NewSeriesHandler(db)
@@ -222,6 +225,10 @@ func main() {
 	ytsluHandler.SetSyncService(syncService)
 
 	// YTS-compatible API (public)
+	// LLM discovery — how an agent learns to update the catalog.
+	r.Get("/llms.txt", catalogHandler.LLMsTxt)
+	r.Get("/openapi.json", catalogHandler.OpenAPI)
+
 	r.Route("/api/v2", func(r chi.Router) {
 		// Server config (client reads this to build sidebar)
 		r.Get("/config.json", configHandler.GetConfig)
@@ -256,11 +263,13 @@ func main() {
 
 		// Ratings & Sync
 		r.Post("/get_ratings", ratingsHandler.GetRatings)
-		r.Post("/sync_movie", ratingsHandler.SyncMovie)
-		r.Post("/sync_movies", ratingsHandler.SyncMovies)
-		r.Post("/sync_series", ratingsHandler.SyncSeries)
-		r.Post("/refresh_movie", ratingsHandler.RefreshMovie)
-		r.Post("/refresh_series", ratingsHandler.RefreshSeries)
+		r.Post("/sync_movie", handlers.RequireToken(catalogToken, ratingsHandler.SyncMovie))
+		r.Post("/sync_movies", handlers.RequireToken(catalogToken, ratingsHandler.SyncMovies))
+		r.Post("/sync_series", handlers.RequireToken(catalogToken, ratingsHandler.SyncSeries))
+		r.Post("/refresh_movie", handlers.RequireToken(catalogToken, ratingsHandler.RefreshMovie))
+		r.Post("/refresh_series", handlers.RequireToken(catalogToken, ratingsHandler.RefreshSeries))
+		// LLM-friendly: add by name, server resolves the IMDb id. Token-gated.
+		r.Post("/catalog/add", handlers.RequireToken(catalogToken, catalogHandler.Add))
 
 		// Curated Lists
 		r.Get("/curated_lists.json", curatedHandler.ListCuratedLists)
