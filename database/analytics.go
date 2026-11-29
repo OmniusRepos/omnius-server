@@ -68,7 +68,9 @@ func (d *DB) GetTopMovies(days int, genre string, limit int) ([]models.Movie, er
 	startDate := time.Now().AddDate(0, 0, -days).Format("2006-01-02")
 
 	query := d.Model(&models.Movie{}).
-		Select("movies.*, COALESCE(SUM(s.view_count), 0) as download_count").
+		// The alias must not be "download_count": movies already has that column,
+		// and Postgres rejects ORDER BY on the ambiguous name.
+		Select("movies.*, COALESCE(SUM(s.view_count), 0) as view_total").
 		Joins("LEFT JOIN content_stats_daily s ON s.content_type = 'movie' AND s.content_id = movies.id AND s.stat_date >= ?", startDate)
 
 	if genre != "" {
@@ -79,15 +81,12 @@ func (d *DB) GetTopMovies(days int, genre string, limit int) ([]models.Movie, er
 	err := query.
 		Group("movies.id").
 		Having("COALESCE(SUM(s.view_count), 0) > 0").
-		Order("download_count DESC").
+		Order("view_total DESC, movies.id DESC").
 		Limit(limit).
+		Preload("Torrents").
 		Find(&movies).Error
 	if err != nil {
 		return nil, err
-	}
-
-	for i := range movies {
-		d.DB.Where("movie_id = ?", movies[i].ID).Find(&movies[i].Torrents)
 	}
 
 	return movies, nil

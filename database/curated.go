@@ -1,6 +1,7 @@
 package database
 
 import (
+	"strconv"
 	"strings"
 
 	"gorm.io/gorm/clause"
@@ -28,7 +29,13 @@ func (d *DB) GetCuratedListByID(id uint) (*models.CuratedList, error) {
 
 func (d *DB) GetCuratedList(idOrSlug string) (*models.CuratedList, error) {
 	var l models.CuratedList
-	if err := d.Where("id = ? OR slug = ?", idOrSlug, idOrSlug).First(&l).Error; err != nil {
+	// Compare against id only when the value is numeric: Postgres rejects
+	// "id = 'some-slug'" (invalid bigint) instead of just not matching.
+	query := d.Where("slug = ?", idOrSlug)
+	if id, convErr := strconv.ParseUint(idOrSlug, 10, 64); convErr == nil {
+		query = d.Where("id = ? OR slug = ?", id, idOrSlug)
+	}
+	if err := query.First(&l).Error; err != nil {
 		return nil, err
 	}
 	return &l, nil
@@ -42,10 +49,19 @@ func (d *DB) GetCuratedListMovies(list *models.CuratedList) ([]models.Movie, err
 		Pluck("movie_id", &movieIDs)
 
 	if len(movieIDs) > 0 {
-		var movies []models.Movie
+		var found []models.Movie
+		if err := d.Preload("Torrents").Where("id IN ?", movieIDs).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		// Keep the curated order
+		byID := make(map[uint]models.Movie, len(found))
+		for _, m := range found {
+			byID[m.ID] = m
+		}
+		movies := make([]models.Movie, 0, len(found))
 		for _, id := range movieIDs {
-			if m, err := d.GetMovie(id); err == nil {
-				movies = append(movies, *m)
+			if m, ok := byID[id]; ok {
+				movies = append(movies, m)
 			}
 		}
 		return movies, nil

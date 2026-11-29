@@ -17,6 +17,12 @@ import (
 type SeriesHandler struct {
 	db          *database.DB
 	syncService *services.SyncService
+	healService *services.HealService
+}
+
+// SetHealService wires self-heal so opening a broken series queues a repair.
+func (h *SeriesHandler) SetHealService(s *services.HealService) {
+	h.healService = s
 }
 
 func NewSeriesHandler(db *database.DB) *SeriesHandler {
@@ -125,6 +131,10 @@ func (h *SeriesHandler) SeriesDetails(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, "Series not found")
 		return
+	}
+
+	if h.healService != nil {
+		h.healService.HealSeriesIfBroken(series)
 	}
 
 	// Get episodes if requested

@@ -45,7 +45,7 @@ func (d *DB) ListMovies(filter MovieFilter) ([]models.Movie, int, error) {
 		query = query.Where("rating >= ?", filter.MinimumRating)
 	}
 	if filter.QueryTerm != "" {
-		query = query.Where("title LIKE ? OR imdb_code = ?", "%"+filter.QueryTerm+"%", filter.QueryTerm)
+		query = query.Where("LOWER(title) LIKE ? OR imdb_code = ?", "%"+strings.ToLower(filter.QueryTerm)+"%", filter.QueryTerm)
 	}
 	if filter.Genre != "" {
 		query = query.Where("genres LIKE ?", "%"+filter.Genre+"%")
@@ -87,16 +87,17 @@ func (d *DB) ListMovies(filter MovieFilter) ([]models.Movie, int, error) {
 
 	var movies []models.Movie
 	err := query.
-		Order(fmt.Sprintf("%s %s", sortCol, orderDir)).
+		// id tiebreaker keeps ordering stable across paginated pages when the
+		// sort column has ties (hundreds of movies share a year, and
+		// download_count is often NULL for all); without it, tied rows shuffle
+		// between pages and the client sees duplicates and misses movies.
+		Order(fmt.Sprintf("%s %s, id DESC", sortCol, orderDir)).
 		Limit(filter.Limit).
 		Offset(offset).
+		Preload("Torrents"). // one query for the page, not one per movie
 		Find(&movies).Error
 	if err != nil {
 		return nil, 0, err
-	}
-
-	for i := range movies {
-		d.DB.Where("movie_id = ?", movies[i].ID).Find(&movies[i].Torrents)
 	}
 
 	return movies, int(totalCount), nil

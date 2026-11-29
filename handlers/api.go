@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"time"
+	"math/rand"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -14,6 +16,12 @@ import (
 type APIHandler struct {
 	db          *database.DB
 	syncService *services.SyncService
+	healService *services.HealService
+}
+
+// SetHealService wires self-heal so opening a broken movie queues a repair.
+func (h *APIHandler) SetHealService(s *services.HealService) {
+	h.healService = s
 }
 
 func NewAPIHandler(db *database.DB) *APIHandler {
@@ -134,11 +142,70 @@ func (h *APIHandler) MovieDetails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Self-heal: if this movie lacks details or playable torrents, repair it in
+	// the background (rate-limited per movie) so the next open is better.
+	if h.healService != nil {
+		h.healService.HealMovieIfBroken(movie)
+	}
+
 	data := models.MovieDetailsData{
 		Movie: *movie,
 	}
 
 	writeSuccess(w, data)
+}
+
+// dailyTop builds a "top today" list: the watched titles first (in the order
+// given, without repeats), then titles from pool in an order that is stable
+// within one day and different the next, until limit is reached.
+func dailyTop(watched, pool []models.Movie, limit int, day time.Time) []models.Movie {
+	if limit <= 0 {
+		limit = 10
+	}
+	out := make([]models.Movie, 0, limit)
+	seen := map[uint]bool{}
+	for _, m := range watched {
+		if len(out) == limit {
+			return out
+		}
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			out = append(out, m)
+		}
+	}
+
+	rest := make([]models.Movie, 0, len(pool))
+	for _, m := range pool {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			rest = append(rest, m)
+		}
+	}
+	// Seeded by the calendar day: everyone sees the same list all day.
+	y, mo, d := day.Date()
+	rng := rand.New(rand.NewSource(int64(y)*10000 + int64(mo)*100 + int64(d)))
+	rng.Shuffle(len(rest), func(i, j int) { rest[i], rest[j] = rest[j], rest[i] })
+	for _, m := range rest {
+		if len(out) == limit {
+			break
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// homeRowSort picks the ordering for a genre/general home row.
+//
+// Rows sorted by rating all surface the same handful of top-rated titles and
+// never change, so a row configured with the default "rating" sort (or none)
+// shows the latest added titles first instead; the row's minimum rating still
+// applies as the quality floor. "Top rated"/"Top 10" rows are not affected,
+// and any other explicitly configured sort (year, title, …) is honoured.
+func homeRowSort(sortBy, orderBy, latestColumn string) (string, string) {
+	if sortBy == "" || sortBy == "rating" {
+		return latestColumn, "desc"
+	}
+	return sortBy, orderBy
 }
 
 // HomeMovieSlim is a lightweight movie for home section cards (no torrents, synopsis, cast, etc.)
@@ -261,15 +328,16 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 			// shows carousel/grid.
 			if s.ContentType == "series" {
 				var series []models.Series
+				seriesSort, seriesOrder := homeRowSort(s.SortBy, s.OrderBy, "date_added")
 				switch s.SectionType {
 				case "recent":
 					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, SortBy: "date_added", OrderBy: "desc"})
 				case "genre":
-					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: s.SortBy, OrderBy: s.OrderBy})
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: seriesSort, OrderBy: seriesOrder})
 				case "top_rated":
 					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, MinimumRating: s.MinimumRating, SortBy: "rating", OrderBy: "desc"})
 				default:
-					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: s.SortBy, OrderBy: s.OrderBy})
+					series, _, _ = h.db.ListSeries(database.SeriesFilter{Limit: s.LimitCount, Page: 1, Genre: s.Genre, MinimumRating: s.MinimumRating, SortBy: seriesSort, OrderBy: seriesOrder})
 				}
 				if len(series) > 0 {
 					sections = append(sections, HomeSectionResponse{
@@ -285,6 +353,7 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 			}
 
 			// Query-based sections (carousel, grid, featured, top10)
+			movieSort, movieOrder := homeRowSort(s.SortBy, s.OrderBy, "date_uploaded")
 			switch s.SectionType {
 			case "top_viewed":
 				movies, _ = h.db.GetTopMovies(7, s.Genre, s.LimitCount)
@@ -296,6 +365,23 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 					OrderBy: "desc",
 				})
 			case "top_rated":
+				if s.DisplayType == "top10" {
+					// A "Top 10 Today" ranked purely by rating never changes.
+					// Lead with what was actually watched (today, then this
+					// week) and fill the rest from a daily rotation of the
+					// best-rated titles.
+					today, _ := h.db.GetTopMovies(1, "", s.LimitCount)
+					week, _ := h.db.GetTopMovies(7, "", s.LimitCount)
+					pool, _, _ := h.db.ListMovies(database.MovieFilter{
+						Limit:         50,
+						Page:          1,
+						MinimumRating: s.MinimumRating,
+						SortBy:        "rating",
+						OrderBy:       "desc",
+					})
+					movies = dailyTop(append(today, week...), pool, s.LimitCount, time.Now().UTC())
+					break
+				}
 				movies, _, _ = h.db.ListMovies(database.MovieFilter{
 					Limit:         s.LimitCount,
 					Page:          1,
@@ -309,8 +395,8 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 					Page:          1,
 					Genre:         s.Genre,
 					MinimumRating: s.MinimumRating,
-					SortBy:        s.SortBy,
-					OrderBy:       s.OrderBy,
+					SortBy:        movieSort,
+					OrderBy:       movieOrder,
 				})
 			case "curated_list":
 				if s.CuratedListID != nil {
@@ -325,8 +411,8 @@ func (h *APIHandler) Home(w http.ResponseWriter, r *http.Request) {
 					Page:          1,
 					MinimumRating: s.MinimumRating,
 					Genre:         s.Genre,
-					SortBy:        s.SortBy,
-					OrderBy:       s.OrderBy,
+					SortBy:        movieSort,
+					OrderBy:       movieOrder,
 				})
 			}
 
@@ -575,7 +661,7 @@ func (h *APIHandler) UnifiedSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Search series (in-memory case-insensitive match below)
-	series, _, _ := h.db.ListSeries(database.SeriesFilter{Limit: limit, Page: 1})
+	series, _, _ := h.db.ListSeries(database.SeriesFilter{Limit: limit, Page: 1, QueryTerm: query})
 	var matchedSeries []models.Series
 	queryLower := strings.ToLower(query)
 	for _, s := range series {

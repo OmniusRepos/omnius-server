@@ -162,6 +162,10 @@ func main() {
 
 	// Initialize handlers
 	apiHandler := handlers.NewAPIHandler(db)
+	// Only stream torrents that are in the catalog, and clean up idle ones.
+	torrentService.SetHashAllowList(db.TorrentHashKnown)
+	torrentService.StartIdleEviction(3*time.Hour, 15*time.Minute)
+
 	streamHandler := handlers.NewStreamHandler(torrentService, subtitleService, db)
 	adminHandler := handlers.NewAdminHandler(db, torrentService)
 	adminHandler.SetTemplates(templates)
@@ -171,6 +175,10 @@ func main() {
 
 	// Initialize auth middleware
 	auth := authMiddleware.NewAuthMiddleware(cfg.AdminPassword)
+	handlers.SetAdminSessionChecker(auth.IsAuthed)
+	if cfg.AdminPassword == "admin" {
+		log.Println("WARNING: ADMIN_PASSWORD is the default \"admin\" — set a real one")
+	}
 
 	// Start session cleanup goroutine
 	go func() {
@@ -207,6 +215,16 @@ func main() {
 	// Initialize series handler
 	seriesHandler := handlers.NewSeriesHandler(db)
 	seriesHandler.SetSyncService(syncService)
+
+	// Self-heal: repairs items with missing details, no torrents or only dead
+	// torrents. Runs in small batches on a timer and on demand when a client
+	// opens a broken item. Set SELF_HEAL=off to disable the timer.
+	healService := services.NewHealService(db, syncService)
+	apiHandler.SetHealService(healService)
+	seriesHandler.SetHealService(healService)
+	if os.Getenv("SELF_HEAL") != "off" {
+		healService.Start(3*time.Hour, 100, 10)
+	}
 
 	// Initialize curated handler
 	curatedHandler := handlers.NewCuratedHandler(db)
@@ -314,7 +332,7 @@ func main() {
 		r.Post("/api/login", auth.LoginAPI)
 
 		// YTS API proxy (to search for torrents)
-		r.Get("/api/yts/search", func(w http.ResponseWriter, r *http.Request) {
+		r.With(auth.RequireAuth).Get("/api/yts/search", func(w http.ResponseWriter, r *http.Request) {
 			query := r.URL.Query().Get("query")
 			imdb := r.URL.Query().Get("imdb")
 
@@ -347,7 +365,7 @@ func main() {
 		})
 
 		// EZTV API proxy (to search for series torrents)
-		r.Get("/api/eztv/search", func(w http.ResponseWriter, r *http.Request) {
+		r.With(auth.RequireAuth).Get("/api/eztv/search", func(w http.ResponseWriter, r *http.Request) {
 			imdb := r.URL.Query().Get("imdb")
 			if imdb == "" {
 				http.Error(w, "imdb required", http.StatusBadRequest)
@@ -373,13 +391,13 @@ func main() {
 		})
 
 		// yts.lu (en.yts.lu) discovery proxies — TMDB metadata + torrents
-		r.Get("/api/ytslu/list", ytsluHandler.List)
-		r.Get("/api/ytslu/tv_details", ytsluHandler.TVDetails)
-		r.Get("/api/ytslu/season_details", ytsluHandler.SeasonDetails)
-		r.Get("/api/ytslu/torrents", ytsluHandler.Torrents)
+		r.With(auth.RequireAuth).Get("/api/ytslu/list", ytsluHandler.List)
+		r.With(auth.RequireAuth).Get("/api/ytslu/tv_details", ytsluHandler.TVDetails)
+		r.With(auth.RequireAuth).Get("/api/ytslu/season_details", ytsluHandler.SeasonDetails)
+		r.With(auth.RequireAuth).Get("/api/ytslu/torrents", ytsluHandler.Torrents)
 
 		// Torrent aggregator - search all providers
-		r.Get("/api/torrents/search", func(w http.ResponseWriter, r *http.Request) {
+		r.With(auth.RequireAuth).Get("/api/torrents/search", func(w http.ResponseWriter, r *http.Request) {
 			query := r.URL.Query().Get("query")
 			contentType := r.URL.Query().Get("type") // "movie" or "series"
 			imdb := r.URL.Query().Get("imdb")
@@ -419,7 +437,7 @@ func main() {
 		})
 
 		// IMDB API proxy (to avoid CORS issues)
-		r.Get("/api/imdb/search", func(w http.ResponseWriter, r *http.Request) {
+		r.With(auth.RequireAuth).Get("/api/imdb/search", func(w http.ResponseWriter, r *http.Request) {
 			query := r.URL.Query().Get("query")
 			if query == "" {
 				http.Error(w, "query required", http.StatusBadRequest)
@@ -437,7 +455,7 @@ func main() {
 			io.Copy(w, resp.Body)
 		})
 
-		r.Get("/api/imdb/title/{id}", func(w http.ResponseWriter, r *http.Request) {
+		r.With(auth.RequireAuth).Get("/api/imdb/title/{id}", func(w http.ResponseWriter, r *http.Request) {
 			id := chi.URLParam(r, "id")
 			resp, err := http.Get(imdbAPIBaseURL + "/titles/" + id)
 			if err != nil {
@@ -747,6 +765,25 @@ func main() {
 				})
 			})
 
+			// Self-heal admin API
+			r.Get("/api/heal/status", func(w http.ResponseWriter, rq *http.Request) {
+				records, _ := db.ListHealRecords(200)
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"status":  healService.GetStatus(),
+					"records": records,
+				})
+			})
+			r.Post("/api/heal/run", func(w http.ResponseWriter, rq *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if err := healService.RunAsync(50, 10); err != nil {
+					w.WriteHeader(http.StatusConflict)
+					json.NewEncoder(w).Encode(map[string]interface{}{"status": "error", "message": err.Error()})
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]interface{}{"status": "started"})
+			})
+
 			// Sync/Refresh admin API
 			r.Post("/api/refresh_all_movies", ratingsHandler.RefreshAllMovies)
 			r.Post("/api/refresh_all_series", ratingsHandler.RefreshAllSeries)
@@ -773,13 +810,8 @@ func main() {
 					return
 				}
 
-				// Populate with IMDB data (best-effort — may fail for unusual types)
-				refreshed, refreshErr := syncService.RefreshSeries(series)
-				if refreshErr != nil {
-					log.Printf("[MoveToSeries] RefreshSeries failed for %s: %v (series created with ID %d)", req.ImdbCode, refreshErr, series.ID)
-				} else {
-					series = refreshed
-				}
+				// SyncSeries already populated a newly created series from IMDB
+				// (best-effort; self-heal retries a series left without details).
 
 				// Delete the movie
 				if err := db.DeleteMovie(req.MovieID); err != nil {

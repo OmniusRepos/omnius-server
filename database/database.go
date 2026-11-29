@@ -121,6 +121,7 @@ func (d *DB) migrate() error {
 		&models.ChannelBlocklist{},
 		&models.ServiceConfig{},
 		&models.StoredSubtitle{},
+		&models.HealRecord{},
 	)
 }
 
@@ -133,10 +134,11 @@ func (d *DB) seed() {
 		d.Create(&models.ServiceConfig{ID: "channels", Label: "Live TV", Enabled: false, Icon: "live", DisplayOrder: 3})
 	}
 
-	var top10Count int64
-	d.Model(&models.HomeSection{}).Where("display_type = ?", "top10").Count(&top10Count)
-	if top10Count == 0 {
-		d.Where("1 = 1").Delete(&models.HomeSection{})
+	// Seed defaults only into an empty table. (This used to wipe and reseed
+	// whenever no "top10" section existed, deleting an admin's own layout.)
+	var sectionCount int64
+	d.Model(&models.HomeSection{}).Count(&sectionCount)
+	if sectionCount == 0 {
 		heroContentID := uint(243)
 		sections := []models.HomeSection{
 			{SectionID: "hero_featured", Title: "Featured", DisplayType: "hero", ContentType: "movie", ContentID: &heroContentID, SortBy: "rating", OrderBy: "desc", LimitCount: 1, IsActive: true, DisplayOrder: 0},

@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"gorm.io/gorm/clause"
@@ -33,15 +34,18 @@ func (d *DB) ListChannels(filter ChannelFilter) ([]models.Channel, int, error) {
 		query = query.Where("categories LIKE ?", "%"+filter.Category+"%")
 	}
 	if filter.QueryTerm != "" {
-		query = query.Where("name LIKE ?", "%"+filter.QueryTerm+"%")
+		query = query.Where("LOWER(name) LIKE ?", "%"+strings.ToLower(filter.QueryTerm)+"%")
 	}
 
 	var totalCount int64
-	query.Count(&totalCount)
+	if err := query.Count(&totalCount).Error; err != nil {
+		return nil, 0, err
+	}
 
 	offset := (filter.Page - 1) * filter.Limit
 	var channels []models.Channel
-	err := query.Order("country ASC, name ASC").Limit(filter.Limit).Offset(offset).Find(&channels).Error
+	// id tiebreaker: stable paging when channels share country and name
+	err := query.Order("country ASC, name ASC, id ASC").Limit(filter.Limit).Offset(offset).Find(&channels).Error
 	return channels, int(totalCount), err
 }
 

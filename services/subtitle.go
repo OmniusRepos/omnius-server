@@ -751,15 +751,11 @@ func (s *SubtitleService) doOpenSubtitlesSearch(apiURL string) (*SubtitleSearchR
 // toUTF8 converts text to UTF-8 if it's not already valid UTF-8.
 // Handles Windows-1252/Latin-1 encoded subtitles (common for European languages).
 func toUTF8(s string) string {
+	// Always drop a UTF-8 BOM. Left in, it ends up after the "WEBVTT" header
+	// we prepend, glued to the first cue number, and that cue is lost.
+	s = strings.TrimPrefix(s, "\xEF\xBB\xBF")
 	if utf8.ValidString(s) {
 		return s
-	}
-	// Check for UTF-8 BOM and strip it
-	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
-		s = s[3:]
-		if utf8.ValidString(s) {
-			return s
-		}
 	}
 	// Assume Windows-1252 (superset of Latin-1, most common for European subs)
 	var buf strings.Builder

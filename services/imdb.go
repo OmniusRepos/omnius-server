@@ -146,6 +146,8 @@ type RichMovieData struct {
 	BoxOfficeGross    string
 	YouTubeTrailerID  string
 	AllImages         []string
+	Country           string
+	Awards            string
 }
 
 // FetchTitle gets basic title info
@@ -396,6 +398,12 @@ func (s *IMDBService) FetchRichData(imdbID string) (*RichMovieData, error) {
 		}
 	}
 
+	// Our metadata service relays only the basic title; cast, director,
+	// backdrop, trailer and rating come from the full Cinemeta record.
+	if meta, err := s.fetchCinemetaMeta("movie", imdbID); err == nil {
+		meta.enrichMovie(data)
+	}
+
 	return data, nil
 }
 
@@ -450,6 +458,8 @@ func (data *RichMovieData) ToMovie(imdbCode string) *models.Movie {
 	if data.YouTubeTrailerID != "" {
 		movie.YtTrailerCode = data.YouTubeTrailerID
 	}
+	movie.Country = data.Country
+	movie.Awards = data.Awards
 
 	return movie
 }
@@ -656,6 +666,10 @@ func (s *IMDBService) FetchRichSeriesData(imdbID string) (*RichSeriesData, error
 			})
 		}
 		data.TotalSeasons = len(seasonMap)
+	}
+
+	if meta, err := s.fetchCinemetaMeta("series", imdbID); err == nil {
+		meta.enrichSeries(data)
 	}
 
 	return data, nil

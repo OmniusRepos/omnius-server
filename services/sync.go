@@ -18,8 +18,12 @@ type SyncService struct {
 	imdb            *IMDBService
 	ytslu           *providers.YTSLUProvider
 	subtitleService *SubtitleService
-	mu              sync.Mutex
 	running         bool
+
+	// One lock per IMDb id. A single global lock used to serialize every sync
+	// behind whichever title was slowest, stalling unrelated requests.
+	itemLocksMu sync.Mutex
+	itemLocks   map[string]*sync.Mutex
 
 	searchCache   map[string]time.Time
 	searchCacheMu sync.Mutex
@@ -39,6 +43,34 @@ func NewSyncService(db *database.DB, subtitlesDir string) *SyncService {
 			providers.NewL337xProvider(),
 		},
 		searchCache: make(map[string]time.Time),
+		itemLocks:   make(map[string]*sync.Mutex),
+	}
+}
+
+// lockItem locks the given catalog item and returns its unlock func.
+func (s *SyncService) lockItem(key string) func() {
+	s.itemLocksMu.Lock()
+	m, ok := s.itemLocks[key]
+	if !ok {
+		m = &sync.Mutex{}
+		s.itemLocks[key] = m
+	}
+	s.itemLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+// pruneSearchCache drops expired entries so the cache cannot grow without
+// bound (its keys come from unauthenticated search queries). Caller holds
+// searchCacheMu.
+func (s *SyncService) pruneSearchCache() {
+	if len(s.searchCache) < 500 {
+		return
+	}
+	for k, t := range s.searchCache {
+		if time.Since(t) >= searchCacheTTL {
+			delete(s.searchCache, k)
+		}
 	}
 }
 
@@ -59,6 +91,7 @@ func (s *SyncService) SearchAndSyncFromYTS(query string, max int) ([]models.Movi
 		s.searchCacheMu.Unlock()
 		return nil, nil
 	}
+	s.pruneSearchCache()
 	s.searchCache[q] = time.Now()
 	s.searchCacheMu.Unlock()
 
@@ -104,6 +137,7 @@ func (s *SyncService) SearchAndSyncSeries(query string, max int) ([]models.Serie
 		s.searchCacheMu.Unlock()
 		return nil, nil
 	}
+	s.pruneSearchCache()
 	s.searchCache[cacheKey] = time.Now()
 	s.searchCacheMu.Unlock()
 
@@ -136,7 +170,7 @@ func (s *SyncService) SearchAndSyncSeries(query string, max int) ([]models.Serie
 			continue
 		}
 
-		series, err := s.SyncSeries(t.ID)
+		series, _, err := s.ensureSeries(t.ID)
 		if err != nil {
 			log.Printf("[SearchAndSyncSeries] %s (%s) sync failed: %v", t.PrimaryTitle, t.ID, err)
 			continue
@@ -156,8 +190,7 @@ func (s *SyncService) SearchAndSyncSeries(query string, max int) ([]models.Serie
 
 // SyncMovie fetches metadata and torrents for a movie
 func (s *SyncService) SyncMovie(imdbCode string) (*models.Movie, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockItem(imdbCode)()
 
 	// Check if movie already exists
 	existing, err := s.db.GetMovieByIMDB(imdbCode)
@@ -226,7 +259,7 @@ func (s *SyncService) SyncMovie(imdbCode string) (*models.Movie, error) {
 
 // ScanAllMovieTorrents checks YTS for new torrents for all movies in the DB
 func (s *SyncService) ScanAllMovieTorrents() (scanned, added, skipped int) {
-	movies, _, err := s.db.ListMovies(database.MovieFilter{Limit: 10000})
+	movies, err := s.db.AllMovies() // ListMovies caps a page at 50 rows
 	if err != nil {
 		log.Printf("[ScanTorrents] Failed to list movies: %v", err)
 		return
@@ -274,7 +307,7 @@ func (s *SyncService) ScanAllMovieTorrents() (scanned, added, skipped int) {
 func (s *SyncService) RefreshAllMovies() {
 	log.Println("Starting refresh all movies...")
 
-	movies, _, err := s.db.ListMovies(database.MovieFilter{Limit: 10000})
+	movies, err := s.db.AllMovies() // ListMovies caps a page at 50 rows
 	if err != nil {
 		log.Printf("Failed to list movies: %v", err)
 		return
@@ -311,7 +344,7 @@ func (s *SyncService) RefreshAllMovies() {
 func (s *SyncService) RefreshAllSeries() {
 	log.Println("Starting refresh all TV series...")
 
-	seriesList, _, err := s.db.ListSeries(database.SeriesFilter{Limit: 1000, Page: 1})
+	seriesList, err := s.db.AllSeries() // ListSeries caps a page at 50 rows
 	if err != nil {
 		log.Printf("Failed to list series: %v", err)
 		return
@@ -346,8 +379,7 @@ func (s *SyncService) RefreshAllSeries() {
 
 // RefreshMovie re-fetches data for an existing movie
 func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockItem(movie.ImdbCode)()
 
 	if movie.ImdbCode == "" {
 		return nil, fmt.Errorf("movie has no IMDB code")
@@ -359,17 +391,31 @@ func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
 		return nil, fmt.Errorf("failed to fetch from IMDB: %w", err)
 	}
 
-	// Update movie with rich data
-	movie.Title = richData.Title
+	// Update movie with rich data. Never replace a value we already have with
+	// an empty one: a partial upstream response must not blank out a title,
+	// year, genres or plot (that is how items end up with "no details").
+	if richData.Title != "" {
+		movie.Title = richData.Title
+	}
 	if richData.OriginalTitle != "" {
 		movie.TitleEnglish = richData.OriginalTitle
 	}
-	movie.Year = uint(richData.Year)
-	movie.Runtime = uint(richData.Runtime)
-	movie.Genres = richData.Genres
-	movie.Summary = richData.Plot
-	movie.DescriptionFull = richData.Plot
-	movie.MpaRating = richData.ContentRating
+	if richData.Year > 0 {
+		movie.Year = uint(richData.Year)
+	}
+	if richData.Runtime > 0 {
+		movie.Runtime = uint(richData.Runtime)
+	}
+	if len(richData.Genres) > 0 {
+		movie.Genres = richData.Genres
+	}
+	if richData.Plot != "" {
+		movie.Summary = richData.Plot
+		movie.DescriptionFull = richData.Plot
+	}
+	if richData.ContentRating != "" {
+		movie.MpaRating = richData.ContentRating
+	}
 
 	if richData.Rating > 0 {
 		r := float32(richData.Rating)
@@ -385,11 +431,21 @@ func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
 	if len(richData.Directors) > 0 {
 		movie.Director = richData.Directors[0]
 	}
-	movie.Writers = richData.Writers
-	movie.Cast = richData.Cast
-	movie.Budget = richData.Budget
-	movie.BoxOfficeGross = richData.BoxOfficeGross
-	movie.AllImages = richData.AllImages
+	if len(richData.Writers) > 0 {
+		movie.Writers = richData.Writers
+	}
+	if len(richData.Cast) > 0 {
+		movie.Cast = richData.Cast
+	}
+	if richData.Budget != "" {
+		movie.Budget = richData.Budget
+	}
+	if richData.BoxOfficeGross != "" {
+		movie.BoxOfficeGross = richData.BoxOfficeGross
+	}
+	if len(richData.AllImages) > 0 {
+		movie.AllImages = richData.AllImages
+	}
 
 	if richData.PosterURL != "" {
 		movie.SmallCoverImage = richData.PosterURL
@@ -398,6 +454,15 @@ func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
 	}
 	if richData.BackgroundURL != "" {
 		movie.BackgroundImage = richData.BackgroundURL
+	}
+	if richData.YouTubeTrailerID != "" {
+		movie.YtTrailerCode = richData.YouTubeTrailerID
+	}
+	if richData.Country != "" {
+		movie.Country = richData.Country
+	}
+	if richData.Awards != "" {
+		movie.Awards = richData.Awards
 	}
 
 	movie.Provider = "imdb"
@@ -417,36 +482,67 @@ func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
 	return movie, nil
 }
 
-func (s *SyncService) syncMovieTorrents(movie *models.Movie) {
+// SyncMovieTorrents searches every provider for torrents for the movie and
+// stores the ones not yet known. Returns how many were added.
+func (s *SyncService) SyncMovieTorrents(movie *models.Movie) int {
+	return s.syncMovieTorrents(movie)
+}
+
+func (s *SyncService) syncMovieTorrents(movie *models.Movie) int {
+	// Providers search by title; without one every query would be junk.
+	if strings.TrimSpace(movie.Title) == "" {
+		return 0
+	}
+
+	var candidates []providers.TorrentResult
 	for _, provider := range s.providers {
 		results, err := provider.SearchMovie(movie.Title, int(movie.Year))
 		if err != nil {
 			log.Printf("Failed to search %s for %s: %v", provider.Name(), movie.Title, err)
 			continue
 		}
-
 		for _, result := range results {
-			// Check if torrent already exists
-			existing, _ := s.db.GetTorrentByHash(result.Hash)
-			if existing != nil {
-				continue
-			}
-
-			torrent := result.ToMovieTorrent(movie.ID)
-			torrent.DateUploaded = time.Now().Format("2006-01-02 15:04:05")
-			torrent.DateUploadedUnix = time.Now().Unix()
-
-			if err := s.db.CreateTorrent(torrent); err != nil {
-				log.Printf("Failed to save torrent: %v", err)
+			// Free-text search also returns other titles; keep only this movie's releases
+			if result.BelongsToMovie(movie.ImdbCode, movie.Title, int(movie.Year)) {
+				candidates = append(candidates, result)
 			}
 		}
 	}
+
+	// One good torrent per quality is enough: a quality that already has a
+	// live torrent gets nothing new, and otherwise only the best-seeded
+	// candidate is stored — not every release a provider lists.
+	existing, _ := s.db.GetTorrentsForMovie(movie.ID)
+	covered := map[string]bool{}
+	for _, t := range existing {
+		if t.Seeds > 0 {
+			covered[providers.QualityKey(t.Quality)] = true
+		}
+	}
+
+	added := 0
+	for _, result := range providers.BestPerQuality(candidates) {
+		if covered[providers.QualityKey(result.Quality)] {
+			continue
+		}
+		if known, _ := s.db.GetTorrentByHash(result.Hash); known != nil {
+			continue
+		}
+		torrent := result.ToMovieTorrent(movie.ID)
+		torrent.DateUploaded = time.Now().Format("2006-01-02 15:04:05")
+		torrent.DateUploadedUnix = time.Now().Unix()
+		if err := s.db.CreateTorrent(torrent); err != nil {
+			log.Printf("Failed to save torrent: %v", err)
+			continue
+		}
+		added++
+	}
+	return added
 }
 
 // SyncSeriesWithData creates a series with provided metadata
 func (s *SyncService) SyncSeriesWithData(series *models.Series) (*models.Series, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockItem(series.ImdbCode)()
 
 	// Check if series already exists
 	existing, err := s.db.GetSeriesByIMDB(series.ImdbCode)
@@ -464,31 +560,46 @@ func (s *SyncService) SyncSeriesWithData(series *models.Series) (*models.Series,
 
 // SyncSeries fetches metadata and torrents for a series (legacy, just creates basic entry)
 func (s *SyncService) SyncSeries(imdbCode string) (*models.Series, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	series, created, err := s.ensureSeries(imdbCode)
+	if err != nil {
+		return nil, err
+	}
+	if !created {
+		return series, nil
+	}
+	// A new row holds only the IMDb id. Fill it in now; if that fails the row is
+	// kept and self-heal retries it later.
+	refreshed, err := s.RefreshSeries(series)
+	if err != nil {
+		log.Printf("[SyncSeries] %s created but not populated yet: %v", imdbCode, err)
+		return series, nil
+	}
+	return refreshed, nil
+}
 
-	// Check if series already exists
+// ensureSeries returns the series for an IMDb id, creating an empty row for it
+// when missing. The caller is responsible for populating a created row.
+func (s *SyncService) ensureSeries(imdbCode string) (*models.Series, bool, error) {
+	defer s.lockItem(imdbCode)()
+
 	existing, err := s.db.GetSeriesByIMDB(imdbCode)
 	if err == nil && existing != nil {
-		return existing, nil
+		return existing, false, nil
 	}
 
 	series := &models.Series{
 		ImdbCode: imdbCode,
 		Status:   "ongoing",
 	}
-
 	if err := s.db.CreateSeries(series); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-
-	return series, nil
+	return series, true, nil
 }
 
 // RefreshSeries re-fetches all data for an existing series including episodes
 func (s *SyncService) RefreshSeries(series *models.Series) (*models.Series, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockItem(series.ImdbCode)()
 
 	if series.ImdbCode == "" {
 		return nil, fmt.Errorf("series has no IMDB code")
@@ -500,19 +611,34 @@ func (s *SyncService) RefreshSeries(series *models.Series) (*models.Series, erro
 		return nil, fmt.Errorf("failed to fetch from IMDB: %w", err)
 	}
 
-	// Update series with rich data
-	series.Title = richData.Title
-	series.TitleSlug = strings.ToLower(strings.ReplaceAll(richData.Title, " ", "-"))
-	series.Year = uint(richData.Year)
+	// Update series with rich data. Never replace a value we already have with
+	// an empty one (see RefreshMovie).
+	if richData.Title != "" {
+		series.Title = richData.Title
+		series.TitleSlug = strings.ToLower(strings.ReplaceAll(richData.Title, " ", "-"))
+	}
+	if richData.Year > 0 {
+		series.Year = uint(richData.Year)
+	}
 	if richData.EndYear != nil {
 		endYear := uint(*richData.EndYear)
 		series.EndYear = &endYear
 	}
-	series.Runtime = uint(richData.Runtime)
-	series.Genres = richData.Genres
-	series.Summary = richData.Plot
-	series.Status = richData.Status
-	series.TotalSeasons = uint(richData.TotalSeasons)
+	if richData.Runtime > 0 {
+		series.Runtime = uint(richData.Runtime)
+	}
+	if len(richData.Genres) > 0 {
+		series.Genres = richData.Genres
+	}
+	if richData.Plot != "" {
+		series.Summary = richData.Plot
+	}
+	if richData.Status != "" {
+		series.Status = richData.Status
+	}
+	if richData.TotalSeasons > 0 {
+		series.TotalSeasons = uint(richData.TotalSeasons)
+	}
 
 	if richData.Rating > 0 {
 		series.Rating = float32(richData.Rating)
@@ -950,7 +1076,7 @@ func (s *SyncService) syncAll() {
 	log.Println("Starting background sync...")
 
 	// Sync all movies
-	movies, _, err := s.db.ListMovies(database.MovieFilter{Limit: 1000})
+	movies, err := s.db.AllMovies() // ListMovies caps a page at 50 rows
 	if err != nil {
 		log.Printf("Failed to list movies for sync: %v", err)
 		return

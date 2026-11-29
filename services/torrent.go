@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,7 +26,89 @@ type TorrentService struct {
 	downloadDir string
 	torrents    map[string]*torrent.Torrent
 	lastSnap    map[string]speedSnapshot
+	lastUsed    map[string]time.Time
+	active      map[string]int // open stream readers per torrent
+	allowHash   func(string) bool
 	mu          sync.RWMutex
+}
+
+// SetHashAllowList restricts on-demand magnet loading to hashes the function
+// accepts. Without it, anyone could make the server join and seed any torrent
+// by requesting /stream/<hash>.
+func (s *TorrentService) SetHashAllowList(fn func(string) bool) {
+	s.mu.Lock()
+	s.allowHash = fn
+	s.mu.Unlock()
+}
+
+// Acquire marks a torrent as being streamed; call the returned func when the
+// stream ends. A torrent with open streams is never evicted for idleness.
+func (s *TorrentService) Acquire(infoHash string) func() {
+	s.mu.Lock()
+	s.active[infoHash]++
+	s.lastUsed[infoHash] = time.Now()
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.active[infoHash] > 0 {
+			s.active[infoHash]--
+		}
+		if s.active[infoHash] == 0 {
+			delete(s.active, infoHash)
+		}
+		s.lastUsed[infoHash] = time.Now()
+		s.mu.Unlock()
+	}
+}
+
+var hexInfoHash = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+
+// EvictIdle drops torrents nobody has touched for maxIdle and deletes their
+// downloaded data. Returns how many were removed.
+func (s *TorrentService) EvictIdle(maxIdle time.Duration) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	removed := 0
+	for hash, t := range s.torrents {
+		if s.active[hash] > 0 {
+			continue
+		}
+		last, ok := s.lastUsed[hash]
+		if !ok {
+			// Loaded before tracking started: start its idle clock now.
+			s.lastUsed[hash] = time.Now()
+			continue
+		}
+		if time.Since(last) < maxIdle {
+			continue
+		}
+		t.Drop()
+		delete(s.torrents, hash)
+		delete(s.lastSnap, hash)
+		delete(s.lastUsed, hash)
+		// storage.NewFileByInfoHash keeps each torrent under <downloadDir>/<hash>
+		if hexInfoHash.MatchString(hash) {
+			_ = os.RemoveAll(filepath.Join(s.downloadDir, strings.ToLower(hash)))
+			_ = os.RemoveAll(filepath.Join(s.downloadDir, hash))
+		}
+		removed++
+	}
+	return removed
+}
+
+// StartIdleEviction periodically removes idle torrents so disk and peer
+// connections do not grow without bound.
+func (s *TorrentService) StartIdleEviction(maxIdle, every time.Duration) {
+	go func() {
+		ticker := time.NewTicker(every)
+		defer ticker.Stop()
+		for range ticker.C {
+			if n := s.EvictIdle(maxIdle); n > 0 {
+				log.Printf("[Torrent] evicted %d idle torrent(s)", n)
+			}
+		}
+	}()
 }
 
 func NewTorrentService(downloadDir string) (*TorrentService, error) {
@@ -48,6 +131,8 @@ func NewTorrentService(downloadDir string) (*TorrentService, error) {
 		downloadDir: downloadDir,
 		torrents:    make(map[string]*torrent.Torrent),
 		lastSnap:    make(map[string]speedSnapshot),
+		lastUsed:    make(map[string]time.Time),
+		active:      make(map[string]int),
 	}, nil
 }
 
@@ -98,12 +183,28 @@ func (s *TorrentService) AddTorrentFile(data []byte) (*torrent.Torrent, error) {
 }
 
 func (s *TorrentService) GetTorrent(infoHash string) (*torrent.Torrent, bool) {
-	s.mu.RLock()
+	return s.GetTorrentFor(infoHash, false)
+}
+
+// GetTorrentFor is GetTorrent with an explicit trust flag: a trusted caller
+// (a signed-in admin previewing a torrent before importing it) may load a
+// hash that is not in the catalog yet.
+func (s *TorrentService) GetTorrentFor(infoHash string, trusted bool) (*torrent.Torrent, bool) {
+	s.mu.Lock()
 	t, ok := s.torrents[infoHash]
-	s.mu.RUnlock()
+	if ok {
+		s.lastUsed[infoHash] = time.Now()
+	}
+	allow := s.allowHash
+	s.mu.Unlock()
 
 	if ok {
 		return t, true
+	}
+
+	// Only join swarms for torrents the catalog knows about.
+	if !hexInfoHash.MatchString(infoHash) || (!trusted && allow != nil && !allow(infoHash)) {
+		return nil, false
 	}
 
 	// Try to add from magnet if not found
@@ -121,6 +222,7 @@ func (s *TorrentService) GetTorrent(infoHash string) (*torrent.Torrent, bool) {
 	case <-t.GotInfo():
 		s.mu.Lock()
 		s.torrents[infoHash] = t
+		s.lastUsed[infoHash] = time.Now()
 		s.mu.Unlock()
 		return t, true
 	case <-ctx.Done():

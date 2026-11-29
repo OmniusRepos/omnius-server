@@ -48,7 +48,7 @@ func (p *L337xProvider) search(query, category string) ([]TorrentResult, error) 
 
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-	client := &http.Client{}
+	client := providerHTTP
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("1337x request failed: %w", err)
@@ -136,7 +136,7 @@ func (p *L337xProvider) getMagnetLink(torrentURL string) (string, string) {
 
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
-	client := &http.Client{}
+	client := providerHTTP
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", ""

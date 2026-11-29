@@ -28,6 +28,11 @@ func (h *RatingsHandler) GetRatings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// One query per code: cap the batch so a single request stays cheap.
+	if len(imdbCodes) > 200 {
+		imdbCodes = imdbCodes[:200]
+	}
+
 	ratings := make(map[string]models.LocalRating)
 
 	for _, code := range imdbCodes {

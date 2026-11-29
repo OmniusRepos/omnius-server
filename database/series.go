@@ -43,7 +43,7 @@ func (d *DB) ListSeries(filter SeriesFilter) ([]models.Series, int, error) {
 		query = query.Where("rating >= ?", filter.MinimumRating)
 	}
 	if filter.QueryTerm != "" {
-		query = query.Where("title LIKE ? OR imdb_code = ?", "%"+filter.QueryTerm+"%", filter.QueryTerm)
+		query = query.Where("LOWER(title) LIKE ? OR imdb_code = ?", "%"+strings.ToLower(filter.QueryTerm)+"%", filter.QueryTerm)
 	}
 	if filter.Genre != "" {
 		query = query.Where("genres LIKE ?", "%"+filter.Genre+"%")
@@ -139,13 +139,9 @@ func (d *DB) GetEpisodes(seriesID uint, season int) ([]models.Episode, error) {
 	}
 
 	var episodes []models.Episode
-	err := query.Order("season_number, episode_number").Find(&episodes).Error
+	err := query.Order("season_number, episode_number").Preload("Torrents").Find(&episodes).Error
 	if err != nil {
 		return nil, err
-	}
-
-	for i := range episodes {
-		d.DB.Where("episode_id = ?", episodes[i].ID).Find(&episodes[i].Torrents)
 	}
 
 	return episodes, nil
@@ -184,7 +180,28 @@ func (d *DB) GetEpisodeTorrents(episodeID uint) ([]models.EpisodeTorrent, error)
 	return torrents, err
 }
 
+// CreateEpisodeTorrent stores a torrent for an episode unless that episode
+// already has the same info-hash (series are re-synced repeatedly and each
+// pass would otherwise insert duplicates) or is already well served in that
+// quality. A skipped torrent is not an error.
 func (d *DB) CreateEpisodeTorrent(t *models.EpisodeTorrent) error {
+	var count int64
+	d.Model(&models.EpisodeTorrent{}).
+		Where("episode_id = ? AND LOWER(hash) = ?", t.EpisodeID, strings.ToLower(t.Hash)).
+		Count(&count)
+	if count > 0 {
+		return nil
+	}
+	// One good torrent per quality is enough. Skip a release when the episode
+	// already has a live torrent of the same quality that is seeded at least
+	// as well; a better-seeded one is still accepted.
+	d.Model(&models.EpisodeTorrent{}).
+		Where("episode_id = ? AND LOWER(TRIM(quality)) = ? AND seeds > 0 AND seeds >= ?",
+			t.EpisodeID, strings.ToLower(strings.TrimSpace(t.Quality)), t.Seeds).
+		Count(&count)
+	if count > 0 {
+		return nil
+	}
 	return d.Create(t).Error
 }
 

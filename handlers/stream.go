@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -36,7 +37,7 @@ func (h *StreamHandler) Stream(w http.ResponseWriter, r *http.Request) {
 		fileIndex = -1 // Will auto-select largest video file
 	}
 
-	t, ok := h.torrentService.GetTorrent(infoHash)
+	t, ok := h.torrentService.GetTorrentFor(infoHash, adminSessionOK != nil && adminSessionOK(r))
 	if !ok {
 		http.Error(w, "Torrent not found or failed to load", http.StatusNotFound)
 		return
@@ -62,6 +63,24 @@ func (h *StreamHandler) Stream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to get file reader: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// Every Range request opens a torrent reader with its own readahead; it must
+	// be closed, and closing it when the client goes away also unblocks a Read
+	// stuck on a stalled torrent (io.Copy does not watch the request context).
+	if closer, ok := reader.(io.Closer); ok {
+		done := make(chan struct{})
+		defer close(done)
+		var once sync.Once
+		closeReader := func() { once.Do(func() { closer.Close() }) }
+		defer closeReader()
+		go func() {
+			select {
+			case <-r.Context().Done():
+				closeReader()
+			case <-done:
+			}
+		}()
+	}
+	defer h.torrentService.Acquire(infoHash)()
 
 	// Set content type based on extension
 	contentType := services.GetContentType(fileName)
@@ -168,7 +187,7 @@ func (h *StreamHandler) Stats(w http.ResponseWriter, r *http.Request) {
 	stats := h.torrentService.GetStats()
 
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"status":"ok","data":%v}`, stats)
+	json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok", "data": stats})
 }
 
 // StartStream handles POST /api/v2/stream/start
@@ -187,7 +206,7 @@ func (h *StreamHandler) StartStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t, ok := h.torrentService.GetTorrent(req.Hash)
+	t, ok := h.torrentService.GetTorrentFor(req.Hash, adminSessionOK != nil && adminSessionOK(r))
 	if !ok {
 		http.Error(w, "Failed to load torrent", http.StatusNotFound)
 		return
@@ -253,7 +272,7 @@ func (h *StreamHandler) StreamStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t, ok := h.torrentService.GetTorrent(hash)
+	t, ok := h.torrentService.GetTorrentFor(hash, adminSessionOK != nil && adminSessionOK(r))
 	if !ok {
 		http.Error(w, "Torrent not found", http.StatusNotFound)
 		return
@@ -310,7 +329,7 @@ func (h *StreamHandler) ListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	t, ok := h.torrentService.GetTorrent(hash)
+	t, ok := h.torrentService.GetTorrentFor(hash, adminSessionOK != nil && adminSessionOK(r))
 	if !ok {
 		http.Error(w, "Torrent not found", http.StatusNotFound)
 		return

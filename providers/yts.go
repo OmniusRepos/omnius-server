@@ -3,7 +3,6 @@ package providers
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -73,7 +72,7 @@ func (p *YTSProvider) SearchMovie(title string, year int) ([]TorrentResult, erro
 	}
 	params.Set("limit", "10")
 
-	resp, err := http.Get(p.baseURL + "/list_movies.json?" + params.Encode())
+	resp, err := providerHTTP.Get(p.baseURL + "/list_movies.json?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("YTS request failed: %w", err)
 	}
@@ -102,6 +101,7 @@ func (p *YTSProvider) SearchMovie(title string, year int) ([]TorrentResult, erro
 				Size:      t.Size,
 				SizeBytes: uint64(t.SizeBytes),
 				Source:    "YTS",
+				ImdbCode:  movie.ImdbCode,
 			})
 		}
 	}
@@ -130,7 +130,7 @@ func (p *YTSProvider) SearchMoviesByQuery(query string, limit int) ([]YTSMovieHi
 	params.Set("query_term", query)
 	params.Set("limit", strconv.Itoa(limit))
 
-	resp, err := http.Get(p.baseURL + "/list_movies.json?" + params.Encode())
+	resp, err := providerHTTP.Get(p.baseURL + "/list_movies.json?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("YTS request failed: %w", err)
 	}

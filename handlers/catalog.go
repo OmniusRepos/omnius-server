@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -20,11 +21,22 @@ func NewCatalogHandler(imdb *services.IMDBService, sync *services.SyncService) *
 	return &CatalogHandler{imdb: imdb, sync: sync}
 }
 
-// RequireToken gates a write handler behind a shared bearer token. When token is
-// empty the gate is open (unconfigured); set CATALOG_TOKEN to require it.
+// adminSessionOK reports whether a request carries a valid admin session.
+// Set once at startup via SetAdminSessionChecker.
+var adminSessionOK func(*http.Request) bool
+
+// SetAdminSessionChecker lets token-gated endpoints also accept a signed-in admin.
+func SetAdminSessionChecker(fn func(*http.Request) bool) { adminSessionOK = fn }
+
+// RequireToken gates a write handler. A request passes with
+// "Authorization: Bearer <CATALOG_TOKEN>" or with a valid admin session.
+// With no token configured only the admin session passes: the gate fails
+// closed, since these endpoints create and overwrite catalog rows.
 func RequireToken(token string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if token != "" && r.Header.Get("Authorization") != "Bearer "+token {
+		tokenOK := token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) == 1
+		sessionOK := adminSessionOK != nil && adminSessionOK(r)
+		if !tokenOK && !sessionOK {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: send Authorization: Bearer <token>"})

@@ -3,7 +3,6 @@ package providers
 import (
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -67,7 +66,7 @@ func (p *EZTVProvider) SearchSeries(title string, season, episode int) ([]Torren
 	params.Set("limit", "100")
 
 	// EZTV requires IMDB ID, so we search by title pattern
-	resp, err := http.Get(p.baseURL + "/get-torrents?" + params.Encode())
+	resp, err := providerHTTP.Get(p.baseURL + "/get-torrents?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("EZTV request failed: %w", err)
 	}
@@ -119,7 +118,7 @@ func (p *EZTVProvider) SearchByIMDB(imdbID string, season, episode int) ([]Torre
 	params.Set("imdb_id", imdbID)
 	params.Set("limit", "100")
 
-	resp, err := http.Get(p.baseURL + "/get-torrents?" + params.Encode())
+	resp, err := providerHTTP.Get(p.baseURL + "/get-torrents?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("EZTV request failed: %w", err)
 	}
@@ -234,7 +233,7 @@ func FetchEZTVTorrents(imdbID string) ([]EZTVSeriesResult, error) {
 	for page := 1; page <= 5; page++ {
 		params.Set("page", strconv.Itoa(page))
 
-		resp, err := http.Get(EZTVBaseURL + "/get-torrents?" + params.Encode())
+		resp, err := providerHTTP.Get(EZTVBaseURL + "/get-torrents?" + params.Encode())
 		if err != nil {
 			return nil, fmt.Errorf("EZTV request failed: %w", err)
 		}
