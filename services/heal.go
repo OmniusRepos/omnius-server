@@ -115,6 +115,7 @@ type HealStatus struct {
 	CompletedAt    string `json:"completed_at,omitempty"`
 	HashesScraped  int    `json:"hashes_scraped"`
 	HashesAnswered int    `json:"hashes_answered"`
+	TorrentsPruned int    `json:"torrents_pruned"`
 	MoviesBroken   int    `json:"movies_broken"`
 	MoviesTried    int    `json:"movies_tried"`
 	MoviesHealed   int    `json:"movies_healed"`
@@ -236,6 +237,18 @@ func (h *HealService) Run(maxMovies, maxSeries int) error {
 	}()
 
 	h.refreshSwarmStats()
+
+	// With live seed counts in place, drop repeats and torrents made
+	// redundant by a better-seeded one of the same quality.
+	h.setStatus(func(s *HealStatus) { s.Phase = "pruning" })
+	if movies, episodes, err := h.db.PruneRedundantTorrents(); err != nil {
+		h.setStatus(func(s *HealStatus) { s.LastError = "prune torrents: " + err.Error() })
+	} else {
+		h.setStatus(func(s *HealStatus) { s.TorrentsPruned = movies + episodes })
+		if movies+episodes > 0 {
+			log.Printf("[Heal] pruned %d redundant movie torrents and %d redundant episode torrents", movies, episodes)
+		}
+	}
 
 	h.setStatus(func(s *HealStatus) { s.Phase = "movies" })
 	h.healMovies(maxMovies)
