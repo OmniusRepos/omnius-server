@@ -48,7 +48,6 @@ const githubReleasesRepo = "OmniusRepos/omnius-releases"
 
 const imdbAPIBaseURL = "https://cinemeta.omnius.lol"
 // YTS API URL - auto-detected from working mirrors
-var ytsAPIBaseURL string
 var ytsMirrors = []string{
 	"https://yts.bz/api/v2",
 	"https://yts.gg/api/v2",
@@ -59,19 +58,8 @@ var ytsMirrors = []string{
 	"https://yts.torrentbay.st/api/v2",
 }
 
-func init() {
-	// Allow override via env var
-	if url := os.Getenv("YTS_API_URL"); url != "" {
-		ytsAPIBaseURL = url
-		providers.YTSBaseURL = url
-		log.Printf("Using YTS API from env: %s", ytsAPIBaseURL)
-	} else {
-		// Auto-detect working mirror
-		go detectWorkingYTSMirror()
-		// Set default while detecting
-		ytsAPIBaseURL = ytsMirrors[0]
-		providers.YTSBaseURL = ytsMirrors[0]
-	}
+func initMirrors(db *database.DB) {
+	configureYTS(db)
 
 	// EZTV mirror detection
 	if url := os.Getenv("EZTV_API_URL"); url != "" {
@@ -100,25 +88,6 @@ func detectWorkingEZTVMirror() {
 	log.Printf("Warning: No working EZTV mirror found, using default: %s", providers.EZTVBaseURL)
 }
 
-func detectWorkingYTSMirror() {
-	client := &http.Client{Timeout: 5 * time.Second}
-	for _, mirror := range ytsMirrors {
-		testURL := mirror + "/list_movies.json?limit=1"
-		resp, err := client.Get(testURL)
-		if err == nil && resp.StatusCode == 200 {
-			resp.Body.Close()
-			ytsAPIBaseURL = mirror
-			providers.YTSBaseURL = mirror
-			log.Printf("YTS mirror detected: %s", mirror)
-			return
-		}
-		if resp != nil {
-			resp.Body.Close()
-		}
-	}
-	log.Printf("Warning: No working YTS mirror found, using default: %s", ytsAPIBaseURL)
-}
-
 func main() {
 	// Load configuration
 	cfg := config.Load()
@@ -129,6 +98,7 @@ func main() {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 	defer db.Close()
+	initMirrors(db)
 
 	// Initialize torrent service
 	torrentService, err := services.NewTorrentService(cfg.DownloadDir)
@@ -340,9 +310,9 @@ func main() {
 
 			var apiURL string
 			if imdb != "" {
-				apiURL = fmt.Sprintf("%s/list_movies.json?query_term=%s&limit=1", ytsAPIBaseURL, url.QueryEscape(imdb))
+				apiURL = fmt.Sprintf("%s/list_movies.json?query_term=%s&limit=1", providers.YTSBaseURL(), url.QueryEscape(imdb))
 			} else if query != "" {
-				apiURL = fmt.Sprintf("%s/list_movies.json?query_term=%s&limit=10", ytsAPIBaseURL, url.QueryEscape(query))
+				apiURL = fmt.Sprintf("%s/list_movies.json?query_term=%s&limit=10", providers.YTSBaseURL(), url.QueryEscape(query))
 			} else {
 				http.Error(w, "query or imdb required", http.StatusBadRequest)
 				return
@@ -525,7 +495,7 @@ func main() {
 			r.Post("/api/yts/sync-featured", func(w http.ResponseWriter, rq *http.Request) {
 				// Fetch featured movies from YTS
 				client := &http.Client{Timeout: 15 * time.Second}
-				apiURL := ytsAPIBaseURL + "/list_movies.json?sort_by=featured&limit=20"
+				apiURL := providers.YTSBaseURL() + "/list_movies.json?sort_by=featured&limit=20"
 				resp, err := client.Get(apiURL)
 				if err != nil {
 					w.Header().Set("Content-Type", "application/json")
@@ -905,86 +875,12 @@ func main() {
 			r.Get("/api/settings/yts", func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				json.NewEncoder(w).Encode(map[string]interface{}{
-					"current_mirror": ytsAPIBaseURL,
+					"current_mirror": providers.YTSBaseURL(),
 					"mirrors":        ytsMirrors,
 				})
 			})
-			r.Put("/api/settings/yts", func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Mirror string `json:"mirror"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					http.Error(w, "Invalid request body", http.StatusBadRequest)
-					return
-				}
-
-				// Validate the mirror URL is in our list or allow custom
-				valid := false
-				for _, m := range ytsMirrors {
-					if m == req.Mirror {
-						valid = true
-						break
-					}
-				}
-
-				// Also allow any URL that ends with /api/v2
-				if !valid && strings.HasSuffix(req.Mirror, "/api/v2") {
-					valid = true
-				}
-
-				if !valid {
-					http.Error(w, "Invalid mirror URL", http.StatusBadRequest)
-					return
-				}
-
-				ytsAPIBaseURL = req.Mirror
-				providers.YTSBaseURL = req.Mirror
-				log.Printf("YTS mirror changed to: %s", ytsAPIBaseURL)
-
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"status":  "ok",
-					"mirror":  ytsAPIBaseURL,
-				})
-			})
-			r.Post("/api/settings/yts/test", func(w http.ResponseWriter, r *http.Request) {
-				var req struct {
-					Mirror string `json:"mirror"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					http.Error(w, "Invalid request body", http.StatusBadRequest)
-					return
-				}
-
-				// Test the mirror
-				client := &http.Client{Timeout: 10 * time.Second}
-				testURL := req.Mirror + "/list_movies.json?limit=1"
-				resp, err := client.Get(testURL)
-				if err != nil {
-					w.Header().Set("Content-Type", "application/json")
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"status":  "error",
-						"message": err.Error(),
-					})
-					return
-				}
-				defer resp.Body.Close()
-
-				if resp.StatusCode != 200 {
-					w.Header().Set("Content-Type", "application/json")
-					json.NewEncoder(w).Encode(map[string]interface{}{
-						"status":  "error",
-						"message": fmt.Sprintf("HTTP %d", resp.StatusCode),
-					})
-					return
-				}
-
-				w.Header().Set("Content-Type", "application/json")
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"status":  "ok",
-					"message": "Mirror is working",
-				})
-			})
+			r.Put("/api/settings/yts", saveYTSMirror(db))
+			r.Post("/api/settings/yts/test", testYTSMirror)
 		})
 
 		// Check for updates via GitHub releases API

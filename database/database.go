@@ -122,6 +122,7 @@ func (d *DB) migrate() error {
 		&models.ServiceConfig{},
 		&models.StoredSubtitle{},
 		&models.HealRecord{},
+		&YTSSetting{},
 	)
 }
 

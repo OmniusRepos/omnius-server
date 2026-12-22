@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 var ytsTrackers = []string{
@@ -21,9 +22,7 @@ var ytsTrackers = []string{
 	"https://tracker.pmman.tech:443/announce",
 }
 
-type YTSProvider struct {
-	baseURL string
-}
+type YTSProvider struct{}
 
 type ytsResponse struct {
 	Status        string `json:"status"`
@@ -51,14 +50,18 @@ type ytsMovie struct {
 	} `json:"torrents"`
 }
 
-// YTSBaseURL is the current working YTS API base URL (auto-detected from mirrors on startup)
-var YTSBaseURL = "https://yts.mx/api/v2"
+// Read the active mirror on every search, including long-lived sync workers.
+var activeYTS atomic.Pointer[string]
 
-func NewYTSProvider() *YTSProvider {
-	return &YTSProvider{
-		baseURL: YTSBaseURL,
+func YTSBaseURL() string {
+	if u := activeYTS.Load(); u != nil {
+		return *u
 	}
+	return "https://yts.mx/api/v2"
 }
+
+func SetYTSBaseURL(u string)       { activeYTS.Store(&u) }
+func NewYTSProvider() *YTSProvider { return &YTSProvider{} }
 
 func (p *YTSProvider) Name() string {
 	return "YTS"
@@ -72,7 +75,7 @@ func (p *YTSProvider) SearchMovie(title string, year int) ([]TorrentResult, erro
 	}
 	params.Set("limit", "10")
 
-	resp, err := providerHTTP.Get(p.baseURL + "/list_movies.json?" + params.Encode())
+	resp, err := providerHTTP.Get(YTSBaseURL() + "/list_movies.json?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("YTS request failed: %w", err)
 	}
@@ -133,7 +136,7 @@ func (p *YTSProvider) SearchMoviesByQuery(query string, limit int) ([]YTSMovieHi
 	params.Set("query_term", query)
 	params.Set("limit", strconv.Itoa(limit))
 
-	resp, err := providerHTTP.Get(p.baseURL + "/list_movies.json?" + params.Encode())
+	resp, err := providerHTTP.Get(YTSBaseURL() + "/list_movies.json?" + params.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("YTS request failed: %w", err)
 	}
