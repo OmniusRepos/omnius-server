@@ -34,7 +34,8 @@ func qualityKey(q string) string {
 //
 // A quality with no seeded torrent keeps all its distinct torrents, so an
 // owner never loses its last options. Pure: no database access.
-func RedundantTorrentIDs(rows []TorrentRow) []uint {
+func RedundantTorrentIDs(rows []TorrentRow) []uint { return redundantIDs(rows, false) }
+func redundantIDs(rows []TorrentRow, episode bool) []uint {
 	type groupKey struct {
 		owner   uint
 		quality string
@@ -72,7 +73,13 @@ func RedundantTorrentIDs(rows []TorrentRow) []uint {
 		if best == -1 {
 			continue // nothing seeded: keep every distinct torrent
 		}
+		// Preserve one alternate when even the best episode release has only one seed.
+		backup := episode && g[best].Seeds == 1
 		for i, r := range g {
+			if i != best && backup && r.Seeds > 0 {
+				backup = false
+				continue
+			}
 			if i != best {
 				redundant = append(redundant, r.ID)
 			}
@@ -114,7 +121,7 @@ func (d *DB) PruneRedundantTorrents() (movieTorrents, episodeTorrents int, err e
 		Select("id, episode_id AS owner, hash, quality, seeds").Scan(&episodeRows).Error; err != nil {
 		return movieTorrents, 0, err
 	}
-	episodeTorrents, err = d.deleteByIDs(&models.EpisodeTorrent{}, RedundantTorrentIDs(episodeRows))
+	episodeTorrents, err = d.deleteByIDs(&models.EpisodeTorrent{}, redundantIDs(episodeRows, true))
 	return movieTorrents, episodeTorrents, err
 }
 

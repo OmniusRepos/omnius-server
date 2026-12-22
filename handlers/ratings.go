@@ -64,7 +64,7 @@ func (h *RatingsHandler) SyncMovie(w http.ResponseWriter, r *http.Request) {
 
 	// Check if movie already exists
 	existing, _ := h.db.GetMovieByIMDB(req.ImdbCode)
-	if existing != nil {
+	if existing != nil && len(services.MovieIssues(existing)) == 0 {
 		// Update franchise if provided
 		if req.Franchise != "" && existing.Franchise != req.Franchise {
 			existing.Franchise = req.Franchise
@@ -110,12 +110,12 @@ type SyncSeriesRequest struct {
 
 // SyncEpisodeData represents episode data with torrents for syncing
 type SyncEpisodeData struct {
-	SeasonNumber  uint                `json:"season_number"`
-	EpisodeNumber uint                `json:"episode_number"`
-	Title         string              `json:"title"`
-	Summary       string              `json:"summary,omitempty"`
-	AirDate       string              `json:"air_date,omitempty"`
-	Torrents      []SyncTorrentData   `json:"torrents,omitempty"`
+	SeasonNumber  uint              `json:"season_number"`
+	EpisodeNumber uint              `json:"episode_number"`
+	Title         string            `json:"title"`
+	Summary       string            `json:"summary,omitempty"`
+	AirDate       string            `json:"air_date,omitempty"`
+	Torrents      []SyncTorrentData `json:"torrents,omitempty"`
 }
 
 // SyncTorrentData represents torrent data for syncing
@@ -144,6 +144,19 @@ func (h *RatingsHandler) SyncSeries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if strings.TrimSpace(req.Title) == "" || req.Year == 0 {
+		if h.syncService == nil {
+			writeError(w, "Series metadata service unavailable")
+			return
+		}
+		series, err := h.syncService.SyncSeries(req.ImdbCode)
+		if err != nil {
+			writeError(w, err.Error())
+			return
+		}
+		writeSuccess(w, map[string]any{"synced": true, "id": series.ID})
+		return
+	}
 	// Check if series already exists
 	existing, _ := h.db.GetSeriesByIMDB(req.ImdbCode)
 	if existing != nil {
@@ -217,31 +230,26 @@ func (h *RatingsHandler) SyncMovies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	synced := 0
-	for _, movie := range movies {
-		existing, _ := h.db.GetMovieByIMDB(movie.ImdbCode)
-		if existing != nil {
-			movie.ID = existing.ID
-			h.db.UpdateMovie(&movie)
-		} else {
-			if err := h.db.CreateMovie(&movie); err == nil {
-				synced++
-			}
+	synced, merged := 0, 0
+	failed := []int{}
+	for i, movie := range movies {
+		if h.syncService == nil {
+			failed = append(failed, i)
+			continue
 		}
-
-		// Sync torrents
-		for _, t := range movie.Torrents {
-			t.MovieID = movie.ID
-			existing, _ := h.db.GetTorrentByHash(t.Hash)
-			if existing == nil {
-				h.db.CreateTorrent(&t)
-			}
+		_, created, err := h.syncService.ImportMovie(movie)
+		if err != nil {
+			failed = append(failed, i)
+			continue
+		}
+		if created {
+			synced++
+		} else {
+			merged++
 		}
 	}
-
 	writeSuccess(w, map[string]interface{}{
-		"synced": synced,
-		"total":  len(movies),
+		"synced": synced, "merged": merged, "failed_indices": failed, "total": len(movies),
 	})
 }
 
@@ -384,4 +392,3 @@ func (h *RatingsHandler) RefreshSeries(w http.ResponseWriter, r *http.Request) {
 		"series":    refreshed,
 	})
 }
-

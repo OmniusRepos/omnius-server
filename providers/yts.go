@@ -90,6 +90,9 @@ func (p *YTSProvider) SearchMovie(title string, year int) ([]TorrentResult, erro
 	var results []TorrentResult
 	for _, movie := range ytsResp.Data.Movies {
 		for _, t := range movie.Torrents {
+			if t.Seeds < 0 {
+				continue
+			}
 			results = append(results, TorrentResult{
 				Title:     fmt.Sprintf("%s (%d) - %s", movie.Title, movie.Year, t.Quality),
 				Hash:      t.Hash,

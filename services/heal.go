@@ -157,8 +157,8 @@ func NewHealService(db *database.DB, syncService *SyncService) *HealService {
 		return ScrapeTrackers(DefaultScrapeTrackers, hashes, 6*time.Second)
 	}
 	h.refreshMovie = func(m *models.Movie) error {
-		_, err := syncService.RefreshMovie(m)
-		return err
+		defer syncService.lockItem(m.ImdbCode)()
+		return syncService.repairMovieDetails(m)
 	}
 	h.findTorrents = func(m *models.Movie) int { return syncService.SyncMovieTorrents(m) }
 	h.refreshSeries = func(s *models.Series) error {
@@ -408,7 +408,7 @@ func (h *HealService) healSeries(max int) {
 	for i := range list {
 		s := &list[i]
 		total, alive := h.db.CountSeriesTorrents(s.ID)
-		issues := SeriesIssues(s, total, alive)
+		issues := h.seriesIssues(s, total, alive)
 		rec := h.db.GetHealRecord("series", s.ID)
 
 		if len(issues) == 0 {
@@ -443,7 +443,7 @@ func (h *HealService) healOneSeries(id uint) bool {
 		return false
 	}
 	total, alive := h.db.CountSeriesTorrents(id)
-	before := SeriesIssues(s, total, alive)
+	before := h.seriesIssues(s, total, alive)
 	if len(before) == 0 {
 		return true
 	}
@@ -459,7 +459,7 @@ func (h *HealService) healOneSeries(id uint) bool {
 	if fresh, err := h.db.GetSeries(id); err == nil && fresh != nil {
 		s = fresh
 		total, alive = h.db.CountSeriesTorrents(id)
-		after = SeriesIssues(s, total, alive)
+		after = h.seriesIssues(s, total, alive)
 	}
 
 	rec := h.db.GetHealRecord("series", id)
@@ -502,7 +502,7 @@ func (h *HealService) HealSeriesIfBroken(s *models.Series) {
 		return
 	}
 	total, alive := h.db.CountSeriesTorrents(s.ID)
-	issues := SeriesIssues(s, total, alive)
+	issues := h.seriesIssues(s, total, alive)
 	if len(issues) == 0 {
 		return
 	}

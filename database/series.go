@@ -185,13 +185,17 @@ func (d *DB) GetEpisodeTorrents(episodeID uint) ([]models.EpisodeTorrent, error)
 // pass would otherwise insert duplicates) or is already well served in that
 // quality. A skipped torrent is not an error.
 func (d *DB) CreateEpisodeTorrent(t *models.EpisodeTorrent) error {
-	var count int64
-	d.Model(&models.EpisodeTorrent{}).
-		Where("episode_id = ? AND LOWER(hash) = ?", t.EpisodeID, strings.ToLower(t.Hash)).
-		Count(&count)
-	if count > 0 {
+	var prior models.EpisodeTorrent
+	if err := d.Where("episode_id = ? AND LOWER(hash) = ?", t.EpisodeID, strings.ToLower(t.Hash)).Limit(1).Find(&prior).Error; err != nil {
+		return err
+	}
+	if prior.ID != 0 {
+		if prior.Seeds == 0 && t.Seeds > 0 {
+			return d.Model(&prior).Updates(map[string]any{"seeds": t.Seeds, "peers": t.Peers}).Error
+		}
 		return nil
 	}
+	var count int64
 	// One good torrent per quality is enough. Skip a release when the episode
 	// already has a live torrent of the same quality that is seeded at least
 	// as well; a better-seeded one is still accepted.
@@ -199,7 +203,7 @@ func (d *DB) CreateEpisodeTorrent(t *models.EpisodeTorrent) error {
 		Where("episode_id = ? AND LOWER(TRIM(quality)) = ? AND seeds > 0 AND seeds >= ?",
 			t.EpisodeID, strings.ToLower(strings.TrimSpace(t.Quality)), t.Seeds).
 		Count(&count)
-	if count > 0 {
+	if count > 0 && (t.Seeds != 1 || count >= 2) {
 		return nil
 	}
 	return d.Create(t).Error
@@ -220,9 +224,21 @@ func (d *DB) GetSeasonPack(id uint) (*models.SeasonPack, error) {
 }
 
 func (d *DB) CreateSeasonPack(p *models.SeasonPack) error {
-	var count int64
-	d.Model(&models.SeasonPack{}).Where("hash = ?", p.Hash).Count(&count)
-	if count > 0 {
+	var prior models.SeasonPack
+	if err := d.Where("lower(hash) = ?", strings.ToLower(p.Hash)).Limit(1).Find(&prior).Error; err != nil {
+		return err
+	}
+	if prior.ID != 0 {
+		if prior.SeriesID != p.SeriesID || prior.Season != p.Season {
+			return fmt.Errorf("pack belongs to a different season")
+		}
+		if prior.Seeds == 0 && p.Seeds > 0 {
+			prior.Seeds = p.Seeds
+			if err := d.Model(&prior).Update("seeds", p.Seeds).Error; err != nil {
+				return err
+			}
+		}
+		*p = prior
 		return nil
 	}
 	return d.Create(p).Error

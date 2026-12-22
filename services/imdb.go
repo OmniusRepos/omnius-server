@@ -284,6 +284,10 @@ func (s *IMDBService) FetchRichData(imdbID string) (*RichMovieData, error) {
 		return nil, fmt.Errorf("failed to fetch title: %w", err)
 	}
 
+	if title.ID != "" && title.ID != imdbID {
+		return nil, fmt.Errorf("IMDb ID mismatch")
+	}
+
 	// Accept movies, TV movies, shorts, and TV specials (standup specials etc.)
 	// tvSpecials are standalone single-episode content, treated as movies for torrent search
 	validTypes := map[string]bool{"movie": true, "tvMovie": true, "short": true, "video": true, "tvSpecial": true}

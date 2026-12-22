@@ -1,8 +1,9 @@
 package handlers
 
 import (
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,7 +30,7 @@ func NewSeriesHandler(db *database.DB) *SeriesHandler {
 	return &SeriesHandler{db: db}
 }
 
-// SetSyncService wires the sync service for online-search auto-import.
+// SetSyncService wires the sync service for explicit online imports.
 func (h *SeriesHandler) SetSyncService(s *services.SyncService) {
 	h.syncService = s
 }
@@ -55,13 +56,6 @@ func (h *SeriesHandler) ListSeries(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, "Failed to fetch series: "+err.Error())
 		return
-	}
-
-	// Auto-import from EZTV+IMDB when searching and local matches are sparse.
-	if h.syncService != nil && filter.QueryTerm != "" && totalCount < 3 {
-		if _, err := h.syncService.SearchAndSyncSeries(filter.QueryTerm, 5); err == nil {
-			series, totalCount, _ = h.db.ListSeries(filter)
-		}
 	}
 
 	if series == nil {
@@ -373,18 +367,18 @@ func (h *SeriesHandler) UpdateSeries(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var updates struct {
-		ImdbCode        string   `json:"imdb_code"`
-		Title           string   `json:"title"`
-		Year            uint     `json:"year"`
-		Rating          float32  `json:"rating"`
-		Runtime         uint     `json:"runtime"`
-		Genres          string   `json:"genres"`
-		Summary         string   `json:"summary"`
-		PosterImage     string   `json:"poster_image"`
-		BackgroundImage string   `json:"background_image"`
-		TotalSeasons    uint     `json:"total_seasons"`
-		Status          string   `json:"status"`
-		Network         string   `json:"network"`
+		ImdbCode        string  `json:"imdb_code"`
+		Title           string  `json:"title"`
+		Year            uint    `json:"year"`
+		Rating          float32 `json:"rating"`
+		Runtime         uint    `json:"runtime"`
+		Genres          string  `json:"genres"`
+		Summary         string  `json:"summary"`
+		PosterImage     string  `json:"poster_image"`
+		BackgroundImage string  `json:"background_image"`
+		TotalSeasons    uint    `json:"total_seasons"`
+		Status          string  `json:"status"`
+		Network         string  `json:"network"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&updates); err != nil {
@@ -442,77 +436,50 @@ func (h *SeriesHandler) ExpandSeasonPack(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Get all episodes for this season
-	episodes, err := h.db.GetEpisodes(pack.SeriesID, int(pack.Season))
-	if err != nil || len(episodes) == 0 {
-		http.Error(w, "No episodes found for this season", http.StatusNotFound)
-		return
-	}
-
-	// Calculate per-episode size (approximate)
-	perEpisodeSize := pack.SizeBytes / uint64(len(episodes))
-	perEpisodeSizeStr := formatSize(perEpisodeSize)
-
-	// Create episode torrents for each episode
-	created := 0
-	for i, ep := range episodes {
-		// Check if this episode already has a torrent with this hash
-		existingTorrents, _ := h.db.GetEpisodeTorrents(ep.ID)
-		hasHash := false
-		for _, t := range existingTorrents {
-			if strings.EqualFold(t.Hash, pack.Hash) {
-				hasHash = true
-				break
-			}
-		}
-		if hasHash {
-			continue
-		}
-
-		torrent := &models.EpisodeTorrent{
-			EpisodeID:     ep.ID,
-			SeriesID:      pack.SeriesID,
-			SeasonNumber:  uint(pack.Season),
-			EpisodeNumber: ep.EpisodeNumber,
-			Hash:          pack.Hash,
-			Quality:       pack.Quality,
-			Seeds:         pack.Seeds,
-			Peers:         pack.Peers,
-			Size:          perEpisodeSizeStr,
-			SizeBytes:     perEpisodeSize,
-			FileIndex:     i, // File index based on episode order (0-indexed)
-		}
-
-		if err := h.db.CreateEpisodeTorrent(torrent); err == nil {
-			created++
-		}
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success":  true,
-		"created":  created,
-		"episodes": len(episodes),
-	})
+	h.expand(w, pack)
 }
 
-func formatSize(bytes uint64) string {
-	const unit = 1024
-	if bytes < unit {
-		return "0 B"
+func (h *SeriesHandler) AddSeasonPack(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SeriesID      uint `json:"series_id"`
+		Season        uint
+		Hash, Quality string
 	}
-	div, exp := uint64(unit), 0
-	for n := bytes / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
+	if json.NewDecoder(r.Body).Decode(&req) != nil || req.SeriesID == 0 || req.Season == 0 {
+		writeJSONCat(w, 400, map[string]string{"error": "Invalid season"})
+		return
 	}
-	return strings.TrimSpace(strings.Replace(
-		strings.Replace(
-			strings.Replace(
-				strings.Replace(
-					fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp]),
-					".0 ", " ", 1),
-				"  ", " ", 1),
-			"  ", " ", 1),
-		"  ", " ", 1))
+	hash := strings.ToUpper(strings.TrimSpace(req.Hash))
+	if len(hash) == 32 {
+		if b, err := base32.StdEncoding.DecodeString(hash); err == nil {
+			hash = hex.EncodeToString(b)
+		}
+	}
+	if _, err := hex.DecodeString(hash); err != nil || len(hash) != 40 || hash == strings.Repeat("0", 40) {
+		writeJSONCat(w, 400, map[string]string{"error": "Invalid hash"})
+		return
+	}
+	if eps, err := h.db.GetEpisodes(req.SeriesID, int(req.Season)); err != nil || len(eps) == 0 {
+		writeJSONCat(w, 404, map[string]string{"error": "Sync episodes first"})
+		return
+	}
+	p := &models.SeasonPack{SeriesID: req.SeriesID, Season: req.Season, Hash: hash, Quality: req.Quality, Source: "admin"}
+	if err := h.db.CreateSeasonPack(p); err != nil {
+		writeJSONCat(w, 409, map[string]string{"error": "Could not register this season pack"})
+		return
+	}
+	h.expand(w, p)
+}
+
+func (h *SeriesHandler) expand(w http.ResponseWriter, p *models.SeasonPack) {
+	if h.syncService == nil {
+		writeJSONCat(w, 503, map[string]string{"error": "Sync service unavailable"})
+		return
+	}
+	n, err := h.syncService.ExpandSeasonPack(p)
+	if err != nil {
+		writeJSONCat(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSONCat(w, 200, map[string]any{"success": true, "mapped": n})
 }

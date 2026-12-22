@@ -1,12 +1,12 @@
 package handlers
 
 import (
-	"time"
-	"math/rand"
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"torrent-server/database"
 	"torrent-server/models"
@@ -28,7 +28,7 @@ func NewAPIHandler(db *database.DB) *APIHandler {
 	return &APIHandler{db: db}
 }
 
-// SetSyncService wires the sync service for online-search auto-import.
+// SetSyncService wires the sync service for explicit online imports.
 func (h *APIHandler) SetSyncService(s *services.SyncService) {
 	h.syncService = s
 }
@@ -56,13 +56,6 @@ func (h *APIHandler) ListMovies(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, "Failed to fetch movies: "+err.Error())
 		return
-	}
-
-	// Auto-import from YTS when searching and local matches are sparse.
-	if h.syncService != nil && filter.QueryTerm != "" && totalCount < 3 {
-		if _, err := h.syncService.SearchAndSyncFromYTS(filter.QueryTerm, 5); err == nil {
-			movies, totalCount, _ = h.db.ListMovies(filter)
-		}
 	}
 
 	if movies == nil {
@@ -628,9 +621,9 @@ type SearchResult struct {
 
 // UnifiedSearchResponse is the response for unified search
 type UnifiedSearchResponse struct {
-	Query    string         `json:"query"`
-	Movies   []models.Movie `json:"movies"`
-	Series   []models.Series `json:"series"`
+	Query    string           `json:"query"`
+	Movies   []models.Movie   `json:"movies"`
+	Series   []models.Series  `json:"series"`
 	Channels []models.Channel `json:"channels"`
 }
 
@@ -660,17 +653,10 @@ func (h *APIHandler) UnifiedSearch(w http.ResponseWriter, r *http.Request) {
 		movies = []models.Movie{}
 	}
 
-	// Search series (in-memory case-insensitive match below)
-	series, _, _ := h.db.ListSeries(database.SeriesFilter{Limit: limit, Page: 1, QueryTerm: query})
-	var matchedSeries []models.Series
-	queryLower := strings.ToLower(query)
-	for _, s := range series {
-		if strings.Contains(strings.ToLower(s.Title), queryLower) {
-			matchedSeries = append(matchedSeries, s)
-			if len(matchedSeries) >= limit {
-				break
-			}
-		}
+	matchedSeries, _, err := h.db.ListSeries(database.SeriesFilter{Limit: limit, Page: 1, QueryTerm: query})
+	if err != nil {
+		writeError(w, "Series lookup failed")
+		return
 	}
 	if matchedSeries == nil {
 		matchedSeries = []models.Series{}

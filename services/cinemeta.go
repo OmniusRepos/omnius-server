@@ -41,13 +41,19 @@ func (l *stringList) UnmarshalJSON(b []byte) error {
 }
 
 type cinemetaMeta struct {
-	Cast           stringList `json:"cast"`
-	Director       stringList `json:"director"`
-	Writer         stringList `json:"writer"`
-	Background     string     `json:"background"`
-	ImdbRating     string     `json:"imdbRating"`
-	Country        string     `json:"country"`
-	Awards         string     `json:"awards"`
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	Description    string          `json:"description"`
+	Year           json.RawMessage `json:"year"`
+	Poster         string          `json:"poster"`
+	Genres         stringList      `json:"genres"`
+	Cast           stringList      `json:"cast"`
+	Director       stringList      `json:"director"`
+	Writer         stringList      `json:"writer"`
+	Background     string          `json:"background"`
+	ImdbRating     string          `json:"imdbRating"`
+	Country        string          `json:"country"`
+	Awards         string          `json:"awards"`
 	TrailerStreams []struct {
 		YtID string `json:"ytId"`
 	} `json:"trailerStreams"`
@@ -69,7 +75,7 @@ func (s *IMDBService) fetchCinemetaMeta(kind, imdbID string) (*cinemetaMeta, err
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return nil, err
 	}
-	if body.Meta == nil {
+	if body.Meta == nil || (body.Meta.ID != "" && body.Meta.ID != imdbID) {
 		return nil, fmt.Errorf("cinemeta has no record for %s", imdbID)
 	}
 	return body.Meta, nil
@@ -92,6 +98,21 @@ func (m *cinemetaMeta) trailer() string {
 // enrichMovie fills whatever the basic lookup left empty. It never replaces a
 // value that is already set.
 func (m *cinemetaMeta) enrichMovie(data *RichMovieData) {
+	if data.Title == "" {
+		data.Title = m.Name
+	}
+	if data.Plot == "" {
+		data.Plot = m.Description
+	}
+	if data.PosterURL == "" {
+		data.PosterURL = m.Poster
+	}
+	if len(data.Genres) == 0 {
+		data.Genres = m.Genres
+	}
+	if data.Year == 0 {
+		data.Year, _ = strconv.Atoi(strings.Trim(string(m.Year), "\""))
+	}
 	if len(data.Directors) == 0 {
 		data.Directors = m.Director
 	}

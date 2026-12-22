@@ -202,8 +202,10 @@ func main() {
 
 	// Initialize sync service (for syncing movies from external sources)
 	syncService := services.NewSyncService(db, subtitlesDir)
+	syncService.SetPackReader(torrentService)
+	adminHandler.Sync = syncService
 
-	// Wire sync service into APIHandler for search auto-import
+	// Wire sync service for explicit online imports
 	apiHandler.SetSyncService(syncService)
 
 	// Initialize ratings handler
@@ -872,6 +874,7 @@ func main() {
 			})
 			r.Delete("/api/series/{id}", seriesHandler.DeleteSeries)
 			r.Put("/api/series/{id}", seriesHandler.UpdateSeries)
+			r.Post("/api/season-packs", seriesHandler.AddSeasonPack)
 			r.Post("/api/season-packs/{id}/expand", seriesHandler.ExpandSeasonPack)
 			r.Post("/episodes/{id}/torrent", seriesHandler.AddEpisodeTorrent)
 

@@ -1,8 +1,11 @@
 package services
 
 import (
+	"errors"
 	"fmt"
+	"gorm.io/gorm"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +16,10 @@ import (
 )
 
 type SyncService struct {
+	ext             *providers.EXT
+	packFiles       func(string) ([]packFile, error)
+	alternates      []providers.TorrentProvider
+	fetchMovie      func(string) (*RichMovieData, error)
 	db              *database.DB
 	providers       []providers.TorrentProvider
 	imdb            *IMDBService
@@ -32,19 +39,32 @@ type SyncService struct {
 const searchCacheTTL = 5 * time.Minute
 
 func NewSyncService(db *database.DB, subtitlesDir string) *SyncService {
-	return &SyncService{
+	svc := &SyncService{
 		db:              db,
+		alternates:      []providers.TorrentProvider{providers.NewTPBProvider(), providers.NewL337xProvider()},
 		imdb:            NewIMDBService(),
 		ytslu:           providers.NewYTSLUProvider(),
 		subtitleService: NewSubtitleServiceWithDB(db, subtitlesDir),
 		providers: []providers.TorrentProvider{
 			providers.NewYTSProvider(),
-			providers.NewEZTVProvider(),
+			providers.NewTPBProvider(),
 			providers.NewL337xProvider(),
 		},
 		searchCache: make(map[string]time.Time),
 		itemLocks:   make(map[string]*sync.Mutex),
 	}
+	if os.Getenv("EXT_ENABLED") == "1" {
+		svc.ext = providers.NewEXT()
+	}
+	if endpoint := os.Getenv("TORZNAB_URL"); endpoint != "" {
+		if p, err := providers.NewTorznab(endpoint, os.Getenv("TORZNAB_API_KEY")); err != nil {
+			log.Print(err)
+		} else {
+			svc.alternates = append([]providers.TorrentProvider{p}, svc.alternates...)
+			svc.providers = append([]providers.TorrentProvider{p}, svc.providers...)
+		}
+	}
+	return svc
 }
 
 // lockItem locks the given catalog item and returns its unlock func.
@@ -190,45 +210,84 @@ func (s *SyncService) SearchAndSyncSeries(query string, max int) ([]models.Serie
 
 // SyncMovie fetches metadata and torrents for a movie
 func (s *SyncService) SyncMovie(imdbCode string) (*models.Movie, error) {
-	defer s.lockItem(imdbCode)()
+	m, _, err := s.ImportMovie(models.Movie{ImdbCode: imdbCode})
+	return m, err
+}
 
-	// Check if movie already exists
-	existing, err := s.db.GetMovieByIMDB(imdbCode)
-	if err == nil && existing != nil {
-		// Update torrents
-		s.syncMovieTorrents(existing)
-		go s.syncSubtitles(imdbCode)
-		return existing, nil
+// ImportMovie resolves new imports against the canonical title before publishing.
+// Existing imports may fill individual gaps without erasing richer fields.
+func (s *SyncService) ImportMovie(in models.Movie) (*models.Movie, bool, error) {
+	id := strings.ToLower(strings.TrimSpace(in.ImdbCode))
+	if !database.ValidIMDbID(id) {
+		return nil, false, errors.New("invalid movie IMDb ID")
 	}
-
-	// Fetch rich data from IMDB API
-	richData, err := s.imdb.FetchRichData(imdbCode)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch from IMDB: %w", err)
+	defer s.lockItem(id)()
+	old, err := s.db.GetMovieByIMDB(id)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
 	}
-
-	// For borderline types (tvSpecial, etc.), check provider availability
-	// to decide whether to treat as movie or series
-	if richData.IMDBType == "tvSpecial" {
-		log.Printf("[SyncMovie] %s is a tvSpecial (%s), checking providers...", imdbCode, richData.Title)
-
-		// Check if YTS has it (movie torrents)
-		yts := providers.NewYTSProvider()
-		ytsResults, _ := yts.SearchMovie(richData.Title, richData.Year)
-		if len(ytsResults) > 0 {
-			log.Printf("[SyncMovie] %s found on YTS (%d results), adding as movie", imdbCode, len(ytsResults))
-		} else {
-			// Not on YTS — check EZTV (series torrents)
-			imdbID := strings.TrimPrefix(imdbCode, "tt")
-			eztvResults, _ := providers.FetchEZTVTorrents(imdbID)
-			if len(eztvResults) > 0 {
-				log.Printf("[SyncMovie] %s not on YTS but found on EZTV (%d results), skipping movie — add as series instead", imdbCode, len(eztvResults))
-				return nil, fmt.Errorf("tvSpecial %s has torrents on EZTV, add as series instead", imdbCode)
-			}
-			log.Printf("[SyncMovie] %s not found on YTS or EZTV, adding as movie anyway", imdbCode)
+	created := false
+	if old == nil {
+		m, e := s.movieDetails(id)
+		if e != nil {
+			return nil, false, e
 		}
+		if !database.CompleteMovie(m) {
+			return nil, false, errors.New("incomplete movie metadata")
+		}
+		m.Franchise = in.Franchise
+		m.ReleaseDate = in.ReleaseDate
+		m.Torrents = s.movieSources(m)
+		created, e = s.db.MergeMovie(*m)
+		if e != nil {
+			return nil, false, e
+		}
+	} else {
+		if _, err = s.db.MergeMovie(in); err != nil {
+			return nil, false, err
+		}
+		old, err = s.db.GetMovieByIMDB(id)
+		if err != nil {
+			return nil, false, err
+		}
+		if !database.CompleteMovie(old) {
+			if err = s.repairMovieDetails(old); err != nil {
+				log.Printf("movie details %s: %v", id, err)
+			}
+		}
+		s.syncMovieTorrents(old)
 	}
+	m, err := s.db.GetMovieByIMDB(id)
+	if err == nil && s.subtitleService != nil {
+		go s.syncSubtitles(id)
+	}
+	return m, created, err
+}
 
+func (s *SyncService) repairMovieDetails(m *models.Movie) error {
+	details, err := s.movieDetails(m.ImdbCode)
+	if err != nil {
+		return err
+	}
+	if _, err = s.db.MergeMovie(*details); err != nil {
+		return err
+	}
+	fresh, err := s.db.GetMovieByIMDB(m.ImdbCode)
+	if err == nil {
+		*m = *fresh
+	}
+	return err
+}
+
+func (s *SyncService) movieDetails(imdbCode string) (*models.Movie, error) {
+	fetch := s.fetchMovie
+	if fetch == nil {
+		fetch = s.imdb.FetchRichData
+	}
+	richData, err := fetch(imdbCode)
+	if err != nil {
+		return nil, fmt.Errorf("fetch movie details: %w", err)
+	}
 	movie := richData.ToMovie(imdbCode)
 	// Set additional data from rich response
 	if len(richData.Directors) > 0 {
@@ -242,17 +301,6 @@ func (s *SyncService) SyncMovie(imdbCode string) (*models.Movie, error) {
 	movie.Provider = "imdb"
 	movie.ContentType = "movie"
 	log.Printf("Fetched rich data from IMDB for %s", imdbCode)
-
-	// Save movie
-	if err := s.db.CreateMovie(movie); err != nil {
-		return nil, err
-	}
-
-	// Fetch torrents
-	s.syncMovieTorrents(movie)
-
-	// Sync subtitles in background
-	go s.syncSubtitles(imdbCode)
 
 	return movie, nil
 }
@@ -275,7 +323,7 @@ func (s *SyncService) ScanAllMovieTorrents() (scanned, added, skipped int) {
 		log.Printf("[ScanTorrents] [%d/%d] Checking %s (%s)...", i+1, total, movie.Title, movie.ImdbCode)
 
 		beforeCount := len(movie.Torrents)
-		s.syncMovieTorrents(&movie)
+		s.SyncMovieTorrents(&movie)
 
 		// Re-fetch to get updated torrent count
 		updated, err := s.db.GetMovieByIMDB(movie.ImdbCode)
@@ -485,16 +533,32 @@ func (s *SyncService) RefreshMovie(movie *models.Movie) (*models.Movie, error) {
 // SyncMovieTorrents searches every provider for torrents for the movie and
 // stores the ones not yet known. Returns how many were added.
 func (s *SyncService) SyncMovieTorrents(movie *models.Movie) int {
+	defer s.lockItem(movie.ImdbCode)()
 	return s.syncMovieTorrents(movie)
 }
 
 func (s *SyncService) syncMovieTorrents(movie *models.Movie) int {
-	// Providers search by title; without one every query would be junk.
-	if strings.TrimSpace(movie.Title) == "" {
+	sources := s.movieSources(movie)
+	if len(sources) == 0 {
 		return 0
 	}
+	if _, err := s.db.MergeMovie(models.Movie{ImdbCode: movie.ImdbCode, Torrents: sources}); err != nil {
+		log.Printf("movie sources: %v", err)
+		return 0
+	}
+	return len(sources)
+}
 
+func (s *SyncService) movieSources(movie *models.Movie) []models.Torrent {
+	if strings.TrimSpace(movie.Title) == "" {
+		return nil
+	}
 	var candidates []providers.TorrentResult
+	for _, r := range s.extSources(movie.ImdbCode, movie.Title) {
+		if movie.Year > 0 && r.BelongsToMovie(movie.ImdbCode, movie.Title, int(movie.Year)) && !extraFile.MatchString(r.Title) {
+			candidates = append(candidates, r)
+		}
+	}
 	for _, provider := range s.providers {
 		results, err := provider.SearchMovie(movie.Title, int(movie.Year))
 		if err != nil {
@@ -503,6 +567,12 @@ func (s *SyncService) syncMovieTorrents(movie *models.Movie) int {
 		}
 		for _, result := range results {
 			// Free-text search also returns other titles; keep only this movie's releases
+			if result.Seeds == 0 || !hexInfoHash.MatchString(result.Hash) || result.Hash == strings.Repeat("0", 40) || (movie.Year == 0 && result.ImdbCode == "") {
+				continue
+			}
+			if extraFile.MatchString(result.Title) && !extraFile.MatchString(movie.Title) {
+				continue
+			}
 			if result.BelongsToMovie(movie.ImdbCode, movie.Title, int(movie.Year)) {
 				candidates = append(candidates, result)
 			}
@@ -520,24 +590,14 @@ func (s *SyncService) syncMovieTorrents(movie *models.Movie) int {
 		}
 	}
 
-	added := 0
+	var out []models.Torrent
 	for _, result := range providers.BestPerQuality(candidates) {
 		if covered[providers.QualityKey(result.Quality)] {
 			continue
 		}
-		if known, _ := s.db.GetTorrentByHash(result.Hash); known != nil {
-			continue
-		}
-		torrent := result.ToMovieTorrent(movie.ID)
-		torrent.DateUploaded = time.Now().Format("2006-01-02 15:04:05")
-		torrent.DateUploadedUnix = time.Now().Unix()
-		if err := s.db.CreateTorrent(torrent); err != nil {
-			log.Printf("Failed to save torrent: %v", err)
-			continue
-		}
-		added++
+		out = append(out, *result.ToMovieTorrent(movie.ID))
 	}
-	return added
+	return out
 }
 
 // SyncSeriesWithData creates a series with provided metadata
@@ -564,22 +624,24 @@ func (s *SyncService) SyncSeries(imdbCode string) (*models.Series, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !created {
+	if !created && series.Title != "" && series.Year > 0 && series.TotalEpisodes > 0 {
 		return series, nil
 	}
-	// A new row holds only the IMDb id. Fill it in now; if that fails the row is
-	// kept and self-heal retries it later.
+	// Fill episode data after validating the basic identity.
 	refreshed, err := s.RefreshSeries(series)
 	if err != nil {
 		log.Printf("[SyncSeries] %s created but not populated yet: %v", imdbCode, err)
-		return series, nil
+		return nil, err
 	}
 	return refreshed, nil
 }
 
-// ensureSeries returns the series for an IMDb id, creating an empty row for it
+// ensureSeries returns the series for an IMDb id, creating a validated row for it
 // when missing. The caller is responsible for populating a created row.
 func (s *SyncService) ensureSeries(imdbCode string) (*models.Series, bool, error) {
+	if !database.ValidIMDbID(imdbCode) {
+		return nil, false, errors.New("invalid series IMDb ID")
+	}
 	defer s.lockItem(imdbCode)()
 
 	existing, err := s.db.GetSeriesByIMDB(imdbCode)
@@ -587,9 +649,19 @@ func (s *SyncService) ensureSeries(imdbCode string) (*models.Series, bool, error
 		return existing, false, nil
 	}
 
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+	t, err := s.imdb.FetchTitle(imdbCode)
+	if err != nil {
+		return nil, false, err
+	}
+	if (t.ID != "" && t.ID != imdbCode) || (t.Type != "tvSeries" && t.Type != "tvMiniSeries") || strings.TrimSpace(t.PrimaryTitle) == "" || t.StartYear <= 0 {
+		return nil, false, errors.New("missing or mismatched series metadata")
+	}
 	series := &models.Series{
-		ImdbCode: imdbCode,
-		Status:   "ongoing",
+		ImdbCode: imdbCode, Title: t.PrimaryTitle, Year: uint(t.StartYear),
+		Status: "ongoing",
 	}
 	if err := s.db.CreateSeries(series); err != nil {
 		return nil, false, err
@@ -709,6 +781,7 @@ func (s *SyncService) RefreshSeries(series *models.Series) (*models.Series, erro
 
 	// Also sync torrents from yts.lu (covers shows EZTV misses; aggregates TPB etc.)
 	s.syncSeriesEpisodeTorrentsYTSLU(series)
+	s.repairEpisodes(series)
 
 	// Re-count episodes from DB (EZTV/yts.lu may have created episodes that IMDB didn't have)
 	if totalEpisodes == 0 {
@@ -756,7 +829,7 @@ func (s *SyncService) syncSeriesEpisodeTorrents(series *models.Series) {
 	bestPerQuality := make(map[epKey]providers.EZTVSeriesResult)
 
 	for _, result := range results {
-		if result.Season == 0 {
+		if result.Season <= 0 || result.Episode < 0 || result.Seeds < 0 || !hexInfoHash.MatchString(result.Hash) || result.Hash == strings.Repeat("0", 40) {
 			continue
 		}
 
@@ -873,10 +946,15 @@ func (s *SyncService) syncSeriesEpisodeTorrentsYTSLU(series *models.Series) {
 	bestPerQuality := make(map[epKey]providers.YTSLUTorrent)
 
 	for _, result := range results {
-		if result.Season == 0 {
+		if result.Season <= 0 || result.Episode < 0 || result.Seeds < 0 || !hexInfoHash.MatchString(result.Hash) || result.Hash == strings.Repeat("0", 40) {
 			continue
 		}
 
+		n, ok := classifyRelease(providers.TorrentResult{Title: result.Title, Hash: result.Hash, Seeds: uint(result.Seeds)}, series, uint(result.Season))
+		if !ok {
+			continue
+		}
+		result.Episode = int(n)
 		// Season packs go straight through (deduped by hash in CreateSeasonPack).
 		if result.Episode == 0 {
 			pack := &models.SeasonPack{
@@ -991,22 +1069,19 @@ func (s *SyncService) SyncEpisode(series *models.Series, season, episode int) er
 		}
 	}
 
-	// Search for torrents
-	for _, provider := range s.providers {
-		results, err := provider.SearchSeries(series.Title, season, episode)
-		if err != nil {
-			continue
-		}
-
-		for _, result := range results {
-			torrent := result.ToEpisodeTorrent(ep.ID)
-			if err := s.db.CreateEpisodeTorrent(torrent); err != nil {
-				log.Printf("Failed to save episode torrent: %v", err)
-			}
+	defer s.lockItem(series.ImdbCode)()
+	s.repairEpisodes(series)
+	fresh, err := s.db.GetEpisodeTorrents(ep.ID)
+	if err != nil {
+		return err
+	}
+	for _, t := range fresh {
+		if t.Seeds > 0 && hexInfoHash.MatchString(t.Hash) {
+			return nil
 		}
 	}
+	return fmt.Errorf("no live source for S%02dE%02d", season, episode)
 
-	return nil
 }
 
 // StartBackgroundSync starts periodic sync of all content
@@ -1083,7 +1158,7 @@ func (s *SyncService) syncAll() {
 	}
 
 	for _, movie := range movies {
-		s.syncMovieTorrents(&movie)
+		s.SyncMovieTorrents(&movie)
 		// Auto-sync subtitles for movies that don't have any
 		if movie.ImdbCode != "" {
 			s.syncSubtitles(movie.ImdbCode)

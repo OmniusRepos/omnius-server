@@ -15,6 +15,7 @@ import (
 )
 
 type AdminHandler struct {
+	Sync           *services.SyncService
 	db             *database.DB
 	torrentService *services.TorrentService
 	templates      *template.Template
@@ -60,47 +61,15 @@ func (h *AdminHandler) AddMovie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	year, _ := strconv.Atoi(r.FormValue("year"))
-	rating, _ := strconv.ParseFloat(r.FormValue("rating"), 32)
-	runtime, _ := strconv.Atoi(r.FormValue("runtime"))
-
-	status := r.FormValue("status")
-	if status == "" {
-		status = "available"
-	}
-
-	movie := &models.Movie{
-		ImdbCode:         r.FormValue("imdb_code"),
-		Title:            r.FormValue("title"),
-		TitleEnglish:     r.FormValue("title_english"),
-		TitleLong:        r.FormValue("title_long"),
-		Slug:             strings.ToLower(strings.ReplaceAll(r.FormValue("title"), " ", "-")),
-		Year:             uint(year),
-		Rating:           float32(rating),
-		Runtime:          uint(runtime),
-		Genres:           strings.Split(r.FormValue("genres"), ","),
-		Summary:          r.FormValue("summary"),
-		DescriptionFull:  r.FormValue("description_full"),
-		Synopsis:         r.FormValue("synopsis"),
-		YtTrailerCode:    r.FormValue("yt_trailer_code"),
-		Language:         r.FormValue("language"),
-		BackgroundImage:  r.FormValue("background_image"),
-		SmallCoverImage:  r.FormValue("small_cover_image"),
-		MediumCoverImage: r.FormValue("medium_cover_image"),
-		LargeCoverImage:  r.FormValue("large_cover_image"),
-		Status:           status,
-		ReleaseDate:      r.FormValue("release_date"),
-	}
-
-	if movie.Language == "" {
-		movie.Language = "en"
-	}
-
-	if err := h.db.CreateMovie(movie); err != nil {
-		http.Error(w, "Failed to create movie: "+err.Error(), http.StatusInternalServerError)
+	if h.Sync == nil {
+		http.Error(w, "Sync unavailable", 503)
 		return
 	}
-
+	movie, _, err := h.Sync.ImportMovie(models.Movie{ImdbCode: r.FormValue("imdb_code"), Franchise: r.FormValue("franchise"), ReleaseDate: r.FormValue("release_date")})
+	if err != nil {
+		http.Error(w, err.Error(), 422)
+		return
+	}
 	// If JSON request, return JSON
 	if r.Header.Get("Accept") == "application/json" {
 		w.Header().Set("Content-Type", "application/json")

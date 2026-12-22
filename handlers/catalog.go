@@ -3,6 +3,7 @@ package handlers
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -47,10 +48,11 @@ func RequireToken(token string, next http.HandlerFunc) http.HandlerFunc {
 }
 
 type catalogItem struct {
-	Query string `json:"query"`
-	Imdb  string `json:"imdb,omitempty"`
-	Title string `json:"title,omitempty"`
-	Type  string `json:"type,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	Query  string `json:"query"`
+	Imdb   string `json:"imdb,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Type   string `json:"type,omitempty"`
 }
 
 // Add handles POST /api/v2/catalog/add
@@ -81,7 +83,17 @@ func (h *CatalogHandler) Add(w http.ResponseWriter, r *http.Request) {
 		if err != nil || len(titles) == 0 {
 			return nil
 		}
-		return &titles[0] // best match
+		var match *services.IMDBTitle
+		for i := range titles {
+			t := &titles[i]
+			if strings.EqualFold(t.PrimaryTitle, name) || strings.EqualFold(fmt.Sprintf("%s (%d)", t.PrimaryTitle, t.StartYear), name) {
+				if match != nil && match.ID != t.ID {
+					return nil
+				}
+				match = t
+			}
+		}
+		return match
 	}
 
 	for _, name := range req.Movies {
@@ -95,7 +107,7 @@ func (h *CatalogHandler) Add(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if _, err := h.sync.SyncMovie(t.ID); err != nil {
-			notFound = append(notFound, catalogItem{Query: name, Imdb: t.ID, Title: t.PrimaryTitle, Type: "movie"})
+			notFound = append(notFound, catalogItem{Query: name, Imdb: t.ID, Title: t.PrimaryTitle, Type: "movie", Reason: err.Error()})
 			continue
 		}
 		added = append(added, catalogItem{Query: name, Imdb: t.ID, Title: t.PrimaryTitle, Type: "movie"})

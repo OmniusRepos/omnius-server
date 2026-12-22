@@ -256,24 +256,14 @@
         },
         body: new URLSearchParams({
           imdb_code: movieForm.imdb_code,
-          title: movieForm.title,
-          year: String(movieForm.year),
-          rating: String(movieForm.rating),
-          runtime: String(movieForm.runtime),
-          genres: movieForm.genres,
-          language: movieForm.language,
-          summary: movieForm.summary,
-          yt_trailer_code: movieForm.yt_trailer_code,
-          medium_cover_image: movieForm.medium_cover_image,
-          background_image: movieForm.background_image,
-          status: movieForm.status,
-          release_date: movieForm.release_date,
           franchise: movieForm.franchise,
         }),
       });
       if (res.ok) {
         showAddModal = false;
         loadMovies();
+      } else {
+        alert(await res.text());
       }
     } catch (err) {
       console.error('Failed to add movie:', err);
@@ -828,7 +818,7 @@
   <form on:submit|preventDefault={handleAddMovie}>
     <div class="form-row">
       <div class="form-group">
-        <label class="form-label" for="imdb_code">IMDB Code</label>
+        <label class="form-label" for="imdb_code">IMDb ID *</label>
         <div class="input-with-button">
           <input type="text" id="imdb_code" class="form-input" bind:value={movieForm.imdb_code} placeholder="tt1234567" />
           <button type="button" class="btn btn-sm btn-secondary" on:click={fetchFromImdb} disabled={fetchingImdb || !movieForm.imdb_code}>
@@ -883,80 +873,15 @@
         </div>
       </div>
     </div>
-    <div class="form-row form-row-4">
-      <div class="form-group">
-        <label class="form-label" for="year">Year</label>
-        <input type="number" id="year" class="form-input" bind:value={movieForm.year} />
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="rating">Rating</label>
-        <input type="number" id="rating" class="form-input" bind:value={movieForm.rating} step="0.1" min="0" max="10" />
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="runtime">Runtime (min)</label>
-        <input type="number" id="runtime" class="form-input" bind:value={movieForm.runtime} min="0" />
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="language">Language</label>
-        <select id="language" class="form-input" bind:value={movieForm.language}>
-          <option value="en">English</option>
-          <option value="es">Spanish</option>
-          <option value="fr">French</option>
-          <option value="de">German</option>
-          <option value="it">Italian</option>
-          <option value="ja">Japanese</option>
-          <option value="ko">Korean</option>
-          <option value="zh">Chinese</option>
-          <option value="hi">Hindi</option>
-          <option value="other">Other</option>
-        </select>
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label" for="genres">Genres</label>
-      <input type="text" id="genres" class="form-input" bind:value={movieForm.genres} placeholder="Action, Drama, Thriller" />
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label class="form-label" for="cover">Cover Image URL</label>
-        <input type="text" id="cover" class="form-input" bind:value={movieForm.medium_cover_image} placeholder="https://..." />
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="background">Background Image URL</label>
-        <input type="text" id="background" class="form-input" bind:value={movieForm.background_image} placeholder="https://..." />
-      </div>
-    </div>
-    <div class="form-group">
-      <label class="form-label" for="yt_trailer">YouTube Trailer Code</label>
-      <input type="text" id="yt_trailer" class="form-input" bind:value={movieForm.yt_trailer_code} placeholder="dQw4w9WgXcQ" />
-    </div>
+    <p class="form-hint">Omnius checks IMDb details and a matching seeded release before adding a movie. You can edit its details after import.</p>
     <div class="form-group">
       <label class="form-label" for="franchise">Franchise</label>
       <input type="text" id="franchise" class="form-input" bind:value={movieForm.franchise} placeholder="e.g., Lord of the Rings, Star Wars" />
     </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label class="form-label checkbox-label">
-          <input type="checkbox" checked={movieForm.status === 'coming_soon'} on:change={(e) => movieForm.status = e.currentTarget.checked ? 'coming_soon' : 'available'} />
-          Coming Soon
-        </label>
-        <p class="form-hint">Mark as upcoming release (no torrents yet)</p>
-      </div>
-      {#if movieForm.status === 'coming_soon'}
-        <div class="form-group">
-          <label class="form-label" for="release_date">Release Date</label>
-          <input type="date" id="release_date" class="form-input" bind:value={movieForm.release_date} />
-        </div>
-      {/if}
-    </div>
-    <div class="form-group">
-      <label class="form-label" for="summary">Summary</label>
-      <textarea id="summary" class="form-input form-textarea" bind:value={movieForm.summary} rows="3"></textarea>
-    </div>
   </form>
   <svelte:fragment slot="footer">
     <button class="btn btn-secondary" on:click={() => showAddModal = false}>Cancel</button>
-    <button class="btn btn-primary" on:click={handleAddMovie}>Add Movie</button>
+    <button class="btn btn-primary" disabled={!movieForm.imdb_code.trim()} on:click={handleAddMovie}>Add Movie</button>
   </svelte:fragment>
 </Modal>
 
@@ -1065,6 +990,9 @@
 <Modal bind:open={showTorrentModal} title="Add Torrent" size="lg" on:close={() => showTorrentModal = false}>
   <p class="modal-subtitle">Adding torrent to: <strong>{selectedMovie?.title}</strong></p>
 
+  {#if selectedMovie?.imdb_code}
+    <a class="btn btn-secondary" target="_blank" rel="noopener noreferrer" href={`https://ext.to/browse/?imdb_id=${encodeURIComponent(selectedMovie.imdb_code)}`}>Find on EXT by IMDb ID ↗</a>
+  {/if}
   <!-- YTS Torrents Section -->
   {#if selectedMovie?.imdb_code}
     <div class="yts-section">

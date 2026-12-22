@@ -126,6 +126,11 @@ func (p *TPBProvider) search(query, category string) ([]TorrentResult, error) {
 			continue
 		}
 
+		if t.IMDB == "0" {
+			t.IMDB = ""
+		} else if t.IMDB != "" && !strings.HasPrefix(t.IMDB, "tt") {
+			t.IMDB = "tt" + t.IMDB
+		}
 		seeds, _ := strconv.ParseUint(t.Seeders, 10, 32)
 		peers, _ := strconv.ParseUint(t.Leechers, 10, 32)
 		sizeBytes, _ := strconv.ParseUint(t.Size, 10, 64)
@@ -134,6 +139,7 @@ func (p *TPBProvider) search(query, category string) ([]TorrentResult, error) {
 		magnet := fmt.Sprintf("magnet:?xt=urn:btih:%s&dn=%s", hash, url.QueryEscape(t.Name))
 
 		results = append(results, TorrentResult{
+			ImdbCode:  t.IMDB,
 			Title:     t.Name,
 			Hash:      hash,
 			MagnetURL: magnet,

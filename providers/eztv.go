@@ -14,22 +14,22 @@ type EZTVProvider struct {
 }
 
 type eztvResponse struct {
-	ImdbID       string        `json:"imdb_id"`
-	TorrentsCount int          `json:"torrents_count"`
-	Torrents     []eztvTorrent `json:"torrents"`
+	ImdbID        string        `json:"imdb_id"`
+	TorrentsCount int           `json:"torrents_count"`
+	Torrents      []eztvTorrent `json:"torrents"`
 }
 
 type eztvTorrent struct {
-	ID            int    `json:"id"`
-	Hash          string `json:"hash"`
-	Filename      string `json:"filename"`
-	Title         string `json:"title"`
-	Season        string `json:"season"`
-	Episode       string `json:"episode"`
-	Seeds         int    `json:"seeds"`
-	Peers         int    `json:"peers"`
-	SizeBytes     string `json:"size_bytes"`
-	MagnetURL     string `json:"magnet_url"`
+	ID              int    `json:"id"`
+	Hash            string `json:"hash"`
+	Filename        string `json:"filename"`
+	Title           string `json:"title"`
+	Season          string `json:"season"`
+	Episode         string `json:"episode"`
+	Seeds           int    `json:"seeds"`
+	Peers           int    `json:"peers"`
+	SizeBytes       string `json:"size_bytes"`
+	MagnetURL       string `json:"magnet_url"`
 	SmallScreenshot string `json:"small_screenshot"`
 }
 
@@ -192,13 +192,18 @@ func formatSize(bytes uint64) string {
 	return fmt.Sprintf("%.1f %cB", float64(bytes)/float64(div), "KMGTPE"[exp])
 }
 
-// ParseSeasonEpisode extracts season and episode numbers from a filename
+var episodePattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s([0-9]{1,2})[ ._-]*e|([0-9]{1,2})x)([0-9]{1,3})(e[0-9]+|-[e]?[0-9]+)?(?:[^a-z0-9]|$)`)
+var packPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:s|season[ ._-]+)([0-9]{1,2})(?:[^a-z0-9]|$)`)
+
+// ParseSeasonEpisode returns episode zero for packs and combined releases.
 func ParseSeasonEpisode(filename string) (season, episode int) {
-	re := regexp.MustCompile(`[Ss](\d{1,2})[Ee](\d{1,2})`)
-	matches := re.FindStringSubmatch(filename)
-	if len(matches) >= 3 {
-		season, _ = strconv.Atoi(matches[1])
-		episode, _ = strconv.Atoi(matches[2])
+	if m := episodePattern.FindStringSubmatch(filename); m != nil {
+		season, _ = strconv.Atoi(m[1] + m[2])
+		if m[4] == "" {
+			episode, _ = strconv.Atoi(m[3])
+		}
+	} else if m := packPattern.FindStringSubmatch(filename); m != nil {
+		season, _ = strconv.Atoi(m[1])
 	}
 	return
 }
@@ -253,7 +258,7 @@ func FetchEZTVTorrents(imdbID string) ([]EZTVSeriesResult, error) {
 			if season == 0 && t.Season != "" {
 				season, _ = strconv.Atoi(t.Season)
 			}
-			if episode == 0 && t.Episode != "" {
+			if episode == 0 && t.Episode != "" && !episodePattern.MatchString(t.Filename) {
 				episode, _ = strconv.Atoi(t.Episode)
 			}
 

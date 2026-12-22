@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type L337xProvider struct {
@@ -35,13 +37,18 @@ func (p *L337xProvider) SearchMovie(title string, year int) ([]TorrentResult, er
 
 func (p *L337xProvider) SearchSeries(title string, season, episode int) ([]TorrentResult, error) {
 	query := fmt.Sprintf("%s S%02dE%02d", title, season, episode)
+	if episode == 0 {
+		query = fmt.Sprintf("%s S%02d", title, season)
+	}
 	return p.search(query, "TV")
 }
 
 func (p *L337xProvider) search(query, category string) ([]TorrentResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
 	searchURL := fmt.Sprintf("%s/category-search/%s/%s/1/", p.baseURL, url.PathEscape(query), category)
 
-	req, err := http.NewRequest("GET", searchURL, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -55,15 +62,15 @@ func (p *L337xProvider) search(query, category string) ([]TorrentResult, error) 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}
 
-	return p.parseSearchResults(string(body))
+	return p.parseSearchResults(ctx, string(body))
 }
 
-func (p *L337xProvider) parseSearchResults(html string) ([]TorrentResult, error) {
+func (p *L337xProvider) parseSearchResults(ctx context.Context, html string) ([]TorrentResult, error) {
 	var results []TorrentResult
 
 	// Parse torrent links from HTML
@@ -78,6 +85,9 @@ func (p *L337xProvider) parseSearchResults(html string) ([]TorrentResult, error)
 	sizeMatches := sizeRe.FindAllStringSubmatch(html, -1)
 
 	for i, match := range linkMatches {
+		if ctx.Err() != nil || i >= 8 {
+			break
+		}
 		if len(match) < 3 {
 			continue
 		}
@@ -101,7 +111,7 @@ func (p *L337xProvider) parseSearchResults(html string) ([]TorrentResult, error)
 		}
 
 		// Get magnet link from torrent page
-		hash, magnetURL := p.getMagnetLink(torrentURL)
+		hash, magnetURL := p.getMagnetLink(ctx, torrentURL)
 		if hash == "" {
 			continue
 		}
@@ -128,8 +138,8 @@ func (p *L337xProvider) parseSearchResults(html string) ([]TorrentResult, error)
 	return results, nil
 }
 
-func (p *L337xProvider) getMagnetLink(torrentURL string) (string, string) {
-	req, err := http.NewRequest("GET", torrentURL, nil)
+func (p *L337xProvider) getMagnetLink(ctx context.Context, torrentURL string) (string, string) {
+	req, err := http.NewRequestWithContext(ctx, "GET", torrentURL, nil)
 	if err != nil {
 		return "", ""
 	}
@@ -143,7 +153,7 @@ func (p *L337xProvider) getMagnetLink(torrentURL string) (string, string) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return "", ""
 	}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { seasonCandidates, type SeasonCandidate } from '../lib/seasonListing';
   import { onMount } from 'svelte';
   import { link, push } from 'svelte-spa-router';
   import { getSeriesDetails, deleteSeries, updateSeries, getSubtitles, getSubtitlePreview, deleteSubtitle, syncSubtitles, type SeriesDetails, type Episode, type StoredSubtitle, type SubtitlePreview } from '../lib/api/client';
@@ -43,7 +44,6 @@
   let seasonTorrentForm = {
     magnet: '',
     quality: '1080p',
-    totalSize: '',
   };
 
   // EZTV torrent search
@@ -346,15 +346,7 @@
   }
 
   async function expandSeasonPack(pack: { id?: number; season: number; quality: string }) {
-    if (!pack.id) {
-      // Find the pack ID from our data
-      const foundPack = series?.season_packs?.find(p => p.season === pack.season && p.quality === pack.quality);
-      if (!foundPack) {
-        alert('Season pack not found');
-        return;
-      }
-      // We need to query for the ID - for now use a workaround
-    }
+    if (!pack.id) return;
 
     try {
       const res = await fetch(`/admin/api/season-packs/${pack.id || 0}/expand`, {
@@ -363,7 +355,7 @@
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        alert(`Created ${data.created} episode torrents from season pack`);
+        alert(`Matched ${data.mapped} episodes to files`);
         await loadSeries();
       } else {
         alert('Failed to expand season pack: ' + (data.error || 'Unknown error'));
@@ -373,28 +365,55 @@
     }
   }
 
+  let listingMatches: SeasonCandidate[] = [];
+  let listingMessage = '';
+  let inspectingPack = false;
+
+  async function previewListing(file?: File) {
+    listingMatches = [];
+    listingMessage = '';
+    seasonTorrentForm.magnet = '';
+    if (!file || !series || selectedSeason === null) return;
+    if (file.size > 8 * 1024 * 1024) {
+      listingMessage = 'Choose a saved page smaller than 8 MB.';
+      return;
+    }
+    const season = selectedSeason;
+    const show = series;
+    try {
+      const text = await file.text();
+      if (selectedSeason !== season || series !== show) return;
+      listingMatches = seasonCandidates(text, show.title, show.year, season);
+      if (!listingMatches.length) listingMessage = 'No matching season magnets found. If the listing only links to release pages, paste a season magnet below.';
+    } catch {
+      listingMessage = 'Unable to read this file.';
+    }
+  }
+
+  function choosePack(item: SeasonCandidate) {
+    seasonTorrentForm.magnet = item.hash;
+    seasonTorrentForm.quality = item.quality || 'unknown';
+  }
+
   function openSeasonTorrentModal(season: number) {
     selectedSeason = season;
-    seasonTorrentForm = { magnet: '', quality: '1080p', totalSize: '' };
+    listingMatches = [];
+    listingMessage = '';
+    seasonTorrentForm = { magnet: '', quality: '1080p' };
     showSeasonTorrentModal = true;
   }
 
-  function extractHashFromMagnet(magnet: string): string {
-    // Extract hash from magnet link: magnet:?xt=urn:btih:HASH&...
-    const match = magnet.match(/btih:([a-fA-F0-9]{40})/i);
-    if (match) return match[1].toUpperCase();
-    // Also try base32 encoded hash
-    const base32Match = magnet.match(/btih:([A-Za-z2-7]{32})/i);
-    if (base32Match) return base32Match[1].toUpperCase();
-    return magnet.trim().toUpperCase(); // Assume it's just the hash
-  }
+  $: inputPack = series && selectedSeason !== null
+    ? seasonCandidates(seasonTorrentForm.magnet, series.title, series.year, selectedSeason)[0]
+    : undefined;
 
   async function handleAddSeasonTorrent() {
-    if (!series || selectedSeason === null) return;
+    if (!series || selectedSeason === null || inspectingPack) return;
 
-    const hash = extractHashFromMagnet(seasonTorrentForm.magnet);
-    if (!hash) {
-      alert('Please enter a valid magnet link or hash');
+    const text = seasonTorrentForm.magnet.trim();
+    const hash = inputPack?.hash ?? text.toUpperCase();
+    if (!/^(?:[A-F0-9]{40}|[A-Z2-7]{32})$/.test(hash)) {
+      alert('Check the series name, year and season in the magnet, or enter a verified info hash.');
       return;
     }
 
@@ -405,58 +424,26 @@
       return;
     }
 
-    // Calculate per-episode size if total size provided
-    let perEpisodeSize = '';
-    if (seasonTorrentForm.totalSize) {
-      const match = seasonTorrentForm.totalSize.match(/([\d.]+)\s*(GB|MB|TB)/i);
-      if (match) {
-        const value = parseFloat(match[1]);
-        const unit = match[2].toUpperCase();
-        const perEpValue = value / seasonEpisodes.length;
-        perEpisodeSize = `${perEpValue.toFixed(1)} ${unit}`;
+    inspectingPack = true;
+    try {
+      const res = await fetch('/admin/api/season-packs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ series_id: series.id, season: selectedSeason, hash, quality: inputPack?.quality || seasonTorrentForm.quality }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        alert(`Matched ${data.mapped} of ${seasonEpisodes.length} episodes to files`);
+        showSeasonTorrentModal = false;
+        selectedSeason = null;
+      } else {
+        alert(data.error || 'Unable to inspect the pack');
       }
-    }
-
-    let created = 0;
-    let failed = 0;
-
-    for (let i = 0; i < seasonEpisodes.length; i++) {
-      const ep = seasonEpisodes[i];
-      try {
-        const res = await fetch(`/admin/episodes/${ep.id}/torrent`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Accept': 'application/json'
-          },
-          body: new URLSearchParams({
-            hash: hash,
-            quality: seasonTorrentForm.quality,
-            size: perEpisodeSize,
-            series_id: String(series.id),
-            season_number: String(selectedSeason),
-            episode_number: String(ep.episode_number),
-            file_index: String(i),
-          }),
-        });
-        if (res.ok) {
-          created++;
-        } else {
-          failed++;
-        }
-      } catch {
-        failed++;
-      }
-    }
-
-    showSeasonTorrentModal = false;
-    selectedSeason = null;
-
-    if (created > 0) {
-      alert(`Added torrent to ${created} episodes` + (failed > 0 ? ` (${failed} failed)` : ''));
       await loadSeries();
-    } else {
-      alert('Failed to add torrents');
+    } catch {
+      alert('Could not reach the server to inspect the pack');
+    } finally {
+      inspectingPack = false;
     }
   }
 
@@ -1086,12 +1073,29 @@
       <strong>Season {selectedSeason}</strong> - {episodesBySeason.get(selectedSeason)?.length || 0} episodes
     </p>
     <p class="text-muted text-sm">
-      Paste a magnet link for the entire season. A torrent entry will be created for each episode with the correct file index.
+      Paste a magnet link for the entire season. Only clearly labeled episode files will be matched.
     </p>
   {/if}
+  {#if series?.imdb_code}
+    <a class="btn btn-secondary" target="_blank" rel="noopener noreferrer" href={`https://ext.to/browse/?imdb_id=${encodeURIComponent(series.imdb_code)}`}>Find on EXT by IMDb ID ↗</a>
+  {/if}
+  <div class="form-group">
+    <label class="form-label" for="listing">Saved season listing (optional)</label>
+    <input type="file" id="listing" accept=".html,.htm,.txt" on:change={e => previewListing(e.currentTarget.files?.[0])} />
+    <p class="text-muted text-sm">Your browser checks the file locally. Choose a release, then select Match episodes to send its hash and quality.</p>
+    {#if listingMessage}<p role="status">{listingMessage}</p>{/if}
+    {#if listingMatches.length}
+      <div class="listing-matches">
+        {#each listingMatches as item (item.hash)}
+          <button type="button" class="btn btn-secondary" aria-pressed={item.hash === seasonTorrentForm.magnet} on:click={() => choosePack(item)}>{item.name}</button>
+        {/each}
+      </div>
+    {/if}
+  </div>
   <form on:submit|preventDefault={handleAddSeasonTorrent}>
     <div class="form-group">
       <label class="form-label" for="season_magnet">Magnet Link / Hash *</label>
+      {#if inputPack}<p role="status">{inputPack.name}</p>{/if}
       <textarea
         id="season_magnet"
         class="form-input form-textarea"
@@ -1104,23 +1108,23 @@
     <div class="form-row">
       <div class="form-group">
         <label class="form-label" for="season_quality">Quality</label>
+        {#if inputPack?.quality}
+        <input id="season_quality" class="form-input" readonly value={inputPack.quality} />
+        {:else}
         <select id="season_quality" class="form-input" bind:value={seasonTorrentForm.quality}>
+          <option value="unknown">Unknown</option>
           <option value="480p">480p</option>
           <option value="720p">720p</option>
           <option value="1080p">1080p</option>
           <option value="2160p">2160p (4K)</option>
         </select>
-      </div>
-      <div class="form-group">
-        <label class="form-label" for="season_size">Total Size (optional)</label>
-        <input type="text" id="season_size" class="form-input" bind:value={seasonTorrentForm.totalSize} placeholder="16.1 GB" />
-        <span class="form-hint">Will be divided among episodes</span>
+        {/if}
       </div>
     </div>
   </form>
   <svelte:fragment slot="footer">
     <button class="btn btn-secondary" on:click={() => showSeasonTorrentModal = false}>Cancel</button>
-    <button class="btn btn-primary" on:click={handleAddSeasonTorrent}>Add to All Episodes</button>
+    <button class="btn btn-primary" disabled={inspectingPack || !seasonTorrentForm.magnet.trim()} on:click={handleAddSeasonTorrent}>{inspectingPack ? 'Checking files…' : 'Match episodes'}</button>
   </svelte:fragment>
 </Modal>
 
@@ -1214,6 +1218,10 @@
 </Modal>
 
 <style>
+  .listing-matches { display: grid; gap: .4rem; max-height: 10rem; overflow: auto; }
+  .listing-matches button { white-space: normal; overflow-wrap: anywhere; text-align: left; }
+  .listing-matches button[aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: -2px; }
+
   .detail-page {
     min-height: 100vh;
   }

@@ -68,7 +68,7 @@ func (r TorrentResult) BelongsToMovie(imdbCode, title string, year int) bool {
 	if year > 0 {
 		// The year must be the very next token: "Alien 1979 1080p", not
 		// "Alien Covenant 2017".
-		return strings.HasPrefix(rest, strconv.Itoa(year))
+		return rest == strconv.Itoa(year) || strings.HasPrefix(rest, strconv.Itoa(year)+" ")
 	}
 	return true
 }
